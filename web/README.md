@@ -42,8 +42,59 @@ stay in the browser.
 ## Flight coverage
 
 Open the **Flight** tab to play the built-in mission, or load another SFL YAML.
-The bundled `marker_grid_20x20_h.json` geometry is used by default; **Grid
-JSON** loads a different complete localization-grid file.
+Physical HyperGrid tiles are the default. The bundled
+`high_rate_localizer/config/hypergrid-mygrid-4x4.json` supplies **tile geometry
+and encoding only**. Candidate tiles form an infinite lattice anchored at
+world `(0,0,0)`, regardless of the input's selected tiles, dimensions, origin,
+or `infinite` flag. **Grid JSON** loads another `fls-marker-grid` tile definition.
+The native format currently requires tile pitch to equal twice marker spacing.
+
+**Camera JSON** accepts the current localizer config or a combined deployed
+camera profile with `image_size`, `calibration` and `camera_mount`. The default
+uses the inline fields of `high_rate_localizer/config/localizer.json`; browser
+tools cannot follow its external `drone_calibration.file` path. The camera mount
+translation, focal lengths, principal point and enabled processing crop affect
+the plan. Current continuous physical-tile coverage supports a level downward
+mount, zero distortion and zero skew, and reports an error for unsupported
+models. It uses a centered rectangle contained in the calibrated ROI and
+checks whole marker disks conservatively through each tile's marker bounds.
+The detector's minimum/maximum dot areas determine the usable height range.
+
+The optimizer minimizes **physical tiles**, each with four HyperGrid dots,
+under a whole-tile visibility rule at the commanded SFL yaw. It reuses the
+continuous route checks and constrained set-cover solver described below.
+An infinite search reduces to a finite candidate envelope derived from route
+endpoints, maximum optical reach and nearby distinct homes. Resource limits
+report an error or an unproven best cover, rather than a false minimum.
+The minimum is conditional on the automatically assigned homes, lattice
+origin and visibility rule. It does not optimize launch assignments or grid
+phase jointly, allow arbitrary four-dot combinations across tiles, or certify
+occlusion, native association, point selection, or the vertical handoff.
+
+**Download grid** exports the selected installation as a complete
+`fls-marker-grid` JSON. It includes new asymmetric cyclic MyGrid signatures
+for every installed tile, marker XYZ, HyperGrid geometry, encoding and home
+assignments in `flight_coverage.homes`. Both the native localizer and grid
+controller can load the same file directly. Point the localizer's `grid_file`
+at it and pass it as the controller's grid argument. No hardware configuration
+or active process changes automatically. Partial/infeasible plans cannot export.
+
+The same engine can run without the UI:
+
+```sh
+npm run plan-tiles -- mission.yaml tile-definition.json camera-config.json output-grid.json
+```
+
+This writes the grid and an `output-grid.json.coverage.json` calculation summary.
+For the supplied `la_svg_orbit.yaml`, the checked-in tile geometry and inline
+camera produce **9 tiles (4 homes + 5 additional)**, proven optimal for these
+assigned homes under the stated rule. The generated installation is
+`high_rate_localizer/config/hypergrid-la-svg-orbit-minimum.json`.
+
+**Legacy windows** retains the older finite grid-ID-matrix planning mode,
+including its bundled `marker_grid_20x20_h.json`. The following window/ID
+requirements describe that legacy mode. Physical mode uses an unlabeled,
+anchored HyperGrid instead of requiring unique static ID windows.
 
 SFL does not define launch XY positions, so the viewer initially assigns each
 drone so its camera starts above a distinct short-range-tile centre, or a
@@ -60,12 +111,12 @@ waypoints, each drone follows the controller's horizontal return to its launch
 XY and then descends there, so its computed takeoff spot is also its landing
 spot.
 
-The camera centre defaults to the Lightbender orchestrator's current
+In legacy mode, the camera centre originally defaults to the Lightbender orchestrator's current
 `[0.04, 0, 0]`-metre launch setting in drone FLU coordinates. The viewer
 rotates that offset by flight yaw before projecting the footprint. All three
 values are editable for another airframe or calibration.
 
-Coverage uses the grid's physical pinhole-camera fields and working range. A
+Legacy coverage uses the grid's physical pinhole-camera fields and working range. A
 continuous swept-footprint pass records every crossed grid cell, including
 cells crossed between display frames. A main-grid requirement is supported
 only when a complete, uniquely decodable window is visible. Adaptive display
@@ -83,6 +134,20 @@ unsupported.
 ## Supported records
 
 - Current blob-grid camera poses and complete localization diagnostics.
+- Both high-rate localizer marker-selection schemas:
+  - **Per technique** (`shared_attitude_max_points` / `pnp_max_points`): each
+    matched marker's `used_by_shared_attitude` / `used_by_pnp` flags are drawn
+    as rings in the image plane (cyan = PnP, dashed orange = SA, dotted =
+    associated but unused), and the SA/PnP marker counts are plotted against
+    the associated pool.
+  - **Shared** (`maximum_pose_points`, older logs): per-technique use is
+    derived from each pose's `used_marker_ids`; frames without them show use
+    as unknown.
+- Pose correction (`config.pose_correction`, `pose_correction_applied`): the
+  run bar shows whether it was applied, pose cards label published drone poses
+  as corrected and show `grid_drone_position_m` (the pre-correction drone
+  position), and the technique comparison offers it as a property. Camera
+  poses and markers stay in the grid frame either way.
 - Main/short-range grid phases, landing tile coordinates, and both marker sets
   in the world and image-plane views.
 - Current ArUco camera poses and marker world poses.
@@ -181,3 +246,55 @@ if the ROI crosses the horizon, no bounded ground polygon is drawn.
 Purple cuboids show each installed tile footprint extruded to the chosen
 maximum drone height. Missing tiles stay empty. These are geometric tile
 volumes, independent of the optical support and marker-area ceiling.
+
+### Joint homes and tiles with Gurobi
+
+Select **Joint homes + tiles (Gurobi)** in the Technique radio group, then click
+**Compute layout**. This runs a local licensed Python solver through the
+Vite dev/preview server. Set `FLS_GUROBI_PYTHON` to an interpreter with `gurobipy`
+and an available license before starting `npm run dev`. Static hosting retains
+fixed-home browser planning but cannot run Gurobi. The endpoint accepts only
+same-origin loopback requests, and runs one solve at a time.
+
+The joint model uses binary installed-tile and drone/home assignment variables.
+Each drone gets one distinct installed home. Route constraints apply to all
+drones. Uncovered outbound/return constraints are added conditionally on the
+chosen home, then solved again. Gurobi uses dual simplex for LP relaxations
+(`Method=1`, `NodeMethod=1`) and MIP for the integer decisions. Simplex alone
+would allow fractional tiles and does not prove an integer minimum.
+
+A separate mission-only integer model gives a lower bound independent of homes.
+A joint export is labeled an **overall minimum** only when the full route is
+validated and the installed count attains that bound. Candidate homes are
+searched among tiles relevant to the animation; equality with the independent
+bound proves that homes outside this search cannot improve the result. If the
+bound is not attained, a license/search limit occurs, or validation fails, the
+technique reports an error rather than claiming a global optimum. The proof is
+for the fixed zero-origin lattice and the existing numerical visibility model,
+not lattice phase, tilt, occlusion or hardware flight.
+
+For rotating LA this gives **7 tiles (4 joint homes + 3 additional)**. The
+mission-only lower bound is also 7 and all outbound/return coverage checks pass.
+The prior fixed-home technique remains available and returns 9.
+
+Command-line equivalent:
+
+```sh
+FLS_GUROBI_PYTHON=/path/to/licensed/python node scripts/plan-joint-tiles.mjs mission.yaml tile.json camera.json output.json
+```
+
+The exported grid includes `flight_coverage.joint_certificate` and updated home
+assignments. Use the new homes with the new grid, rather than retaining the
+fixed-home launch positions.
+
+To start the local UI and Gurobi service together on a stable address:
+
+```sh
+npm run dev:gurobi
+```
+
+Open `http://localhost:5173`. This command finds an existing gurobipy environment
+(explicit `FLS_GUROBI_PYTHON`, this repository's `.venv`, the sibling Lightbender
+`.venv`, or `python3`) and uses a strict port so it cannot silently move to another
+URL. Keep the server running while using the page. A cached page may remain
+visible after the server stops, but its Gurobi button cannot connect.

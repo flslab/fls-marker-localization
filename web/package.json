@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "plan-tiles": "node scripts/plan-physical-tiles.mjs",
     "dev": "vite --configLoader runner",
     "build": "vite build --configLoader runner && node scripts/prepare-dist.mjs",
     "preview": "vite preview",
-    "test": "node --test src/lib/*.test.js"
+    "test": "node --test src/lib/*.test.js",
+    "plan-joint-tiles": "node scripts/plan-joint-tiles.mjs",
+    "dev:gurobi": "node scripts/start-gurobi-preview.mjs"
   },
   "dependencies": {
     "js-yaml": "^4.1.0",

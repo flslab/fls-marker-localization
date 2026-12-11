@@ -39,6 +39,9 @@ function RunStats({ model }) {
     ['Effective FPS', formatNumber(model.fps, 2)],
     ['Valid poses', `${(model.poseRate * 100).toFixed(1)}%`],
     ['Marker IDs', model.markerIds.length.toLocaleString()],
+    ...(model.localizer.poseCorrection.supported
+      ? [['Pose correction', model.localizer.poseCorrection.applied ? `Applied · ${model.correctedFrameCount.toLocaleString()} fr` : 'Off']]
+      : []),
   ];
   return <div className="stats">{stats.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>;
 }
@@ -88,11 +91,17 @@ function ExploreView({ model, selectedIndex, setSelectedIndex, playing, setPlayi
       ? frame.primary
       : (frame.poses.find((pose) => (pose.kind === 'legacy' || pose.kind === 'historical-marker') && pose.markerId === markerId) || null);
   }, [markerId]);
-  const qualitySeries = useMemo(() => [
+  const qualitySeries = useMemo(() => (model.localizer.markerSelection === 'per-technique' ? [
+    // Shared attitude and PnP pick separate subsets; plot both against the associated pool.
+    { key: 'error', label: 'Reproj. px', color: '#9df7c7', get: (frame) => frame.reprojectionError },
+    { key: 'sa', label: 'SA markers', color: '#ff9f66', dash: '5 4', get: (frame) => frame.counts.sharedAttitudeMarkers },
+    { key: 'pnp', label: 'PnP markers', color: '#61d9f4', dash: '5 4', get: (frame) => frame.counts.pnpMarkers },
+    { key: 'matched', label: 'Associated', color: '#a889d8', dash: '2 4', get: (frame) => frame.counts.matched },
+  ] : [
     { key: 'error', label: 'Reproj. px', color: '#ff9f66', get: (frame) => frame.reprojectionError },
     { key: 'used', label: 'Markers used', color: '#9df7c7', dash: '5 4', get: (frame) => frame.counts.markersUsed },
     { key: 'matched', label: 'Map matched', color: '#61d9f4', dash: '2 4', get: (frame) => frame.counts.matched },
-  ], []);
+  ]), [model]);
   const countSeries = useMemo(() => [
     { key: 'blobs', label: 'Blobs', color: '#60736c', get: (frame) => frame.counts.blobs },
     { key: 'tracked', label: 'Tracked', color: '#ff9f66', dash: '3 3', get: (frame) => frame.counts.tracked },

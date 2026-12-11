@@ -1,0 +1,10 @@
+import fs from 'node:fs/promises';
+import { load } from 'js-yaml';
+import { planJointTiles } from './joint-tile-planner.mjs';
+const [mission,grid,camera,output]=process.argv.slice(2);
+if(!output)throw new Error('Usage: node scripts/plan-joint-tiles.mjs mission.yaml tile.json camera.json output.json');
+const [m,g,c]=await Promise.all([mission,grid,camera].map(p=>fs.readFile(p,'utf8')));
+const result=await planJointTiles({mission:load(m),grid:JSON.parse(g),camera:JSON.parse(c)});
+await fs.writeFile(output,JSON.stringify(result.grid,null,2)+'\n');
+await fs.writeFile(output+'.coverage.json',JSON.stringify(result,null,2)+'\n');
+console.log(JSON.stringify(result.certificate,null,2));

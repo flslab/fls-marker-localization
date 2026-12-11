@@ -75,7 +75,11 @@ export function makeDemoLog() {
       map_row: marker.row,
       map_col: marker.col,
       global_position: [gridOrigin[0] - marker.row * spacing, gridOrigin[1] - marker.col * spacing, gridOrigin[2]],
+      // Shared attitude keeps the four central markers; PnP uses every match.
+      used_by_shared_attitude: marker.row >= 1 && marker.row <= 2 && marker.col >= 1 && marker.col <= 2,
+      used_by_pnp: true,
     })) : [];
+    const sharedAttitudeMarkers = matchedMarkers.filter((marker) => marker.used_by_shared_attitude);
 
     return {
       time,
@@ -94,8 +98,11 @@ export function makeDemoLog() {
           drone_position_world_flu_m: cameraPosition,
           drone_orientation_world_flu_rpy_rad: sharedDroneOrientation,
           camera_to_marker_plane_distance_m: cameraPosition[2],
-          markers_used: matchedMarkers.length,
-          used_marker_ids: matchedMarkers.map((marker) => marker.id),
+          markers_used: sharedAttitudeMarkers.length,
+          used_marker_ids: sharedAttitudeMarkers.map((marker) => marker.id),
+          solver: 'shared_attitude_linear',
+          pose_correction_applied: false,
+          grid_drone_position_m: cameraPosition,
           reprojection_rms_px: error,
         },
         {
@@ -113,6 +120,9 @@ export function makeDemoLog() {
           camera_to_marker_plane_distance_m: pnpCameraPosition[2],
           markers_used: matchedMarkers.length,
           used_marker_ids: matchedMarkers.map((marker) => marker.id),
+          solver: 'sqpnp',
+          pose_correction_applied: false,
+          grid_drone_position_m: pnpCameraPosition,
           reprojection_rms_px: error + 0.035,
         },
       ] : [],
@@ -125,7 +135,9 @@ export function makeDemoLog() {
         decoded_tracks: decodedTracks,
         max_marker_age: 0,
         required_marker_count: 4,
-        accepted_marker_count: relativeMarkers.length,
+        accepted_marker_count: matchedMarkers.length,
+        shared_attitude_marker_count: sharedAttitudeMarkers.length,
+        pnp_marker_count: matchedMarkers.length,
         complete_window_count: decoded ? 1 : 0,
         candidate_count: decoded ? 1 : 0,
         best_match_count: decoded ? relativeMarkers.length : 0,
@@ -205,6 +217,7 @@ export function makeDemoLog() {
       blob_grid_localization_enabled: true,
       video_start_time: 0,
       kalman_filter_enabled: true,
+      pose_correction: { applied: false, file: '~/.config/fls-localizer/pose_correction.json', snapshot: null },
       kf_process_noise: 0.5,
       kf_measurement_noise: 0.02,
       marker_grid: {
@@ -228,6 +241,9 @@ export function makeDemoLog() {
         pose_techniques: ['shared_attitude', 'pnp'],
         shared_memory_position: 'drone_position_world',
         shared_memory_pose_technique: 'shared_attitude',
+        pnp_solver: 'sqpnp',
+        shared_attitude_max_points: 4,
+        pnp_max_points: 'all',
         orientation_convention: 'R_c_g=R_d_c^T*R_w_d(q)^T from shared attitude',
         rounding_tolerance_cells: 0.3,
         max_marker_age_seconds: 0,

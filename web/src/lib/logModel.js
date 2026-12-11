@@ -66,6 +66,15 @@ export function classifyPose(record) {
       markerOrientation: asVector(record.marker_orientation_camera_rpy_rad),
       markerId: null,
       poseTechnique: record.pose_technique || null,
+      droneQuaternion: asVector(record.drone_orientation_world_flu_quaternion_xyzw, 4),
+      // Pose-correction logs keep the pre-correction (grid-frame) drone pose
+      // beside the published one. Older logs have neither field: null, not false.
+      correctionApplied: typeof record.pose_correction_applied === 'boolean' ? record.pose_correction_applied : null,
+      gridDronePosition: asVector(record.grid_drone_position_m),
+      gridDroneQuaternion: asVector(record.grid_drone_orientation_quaternion_xyzw, 4),
+      markersUsed: isFiniteNumber(record.markers_used) ? record.markers_used : null,
+      usedMarkerIds: Array.isArray(record.used_marker_ids) ? record.used_marker_ids : null,
+      solver: typeof record.solver === 'string' ? record.solver : null,
       source: record.source === 'blob_grid' ? 'blob-grid' : ('tvec' in record ? 'historical-aruco' : 'aruco'),
       gridType: record.grid_type || null,
       tile: isObject(record.tile) ? record.tile : null,
@@ -263,6 +272,79 @@ function collectMarkerIds(rawFrames) {
   return [...ids].sort((a, b) => a - b);
 }
 
+export const POSE_TECHNIQUES = ['shared_attitude', 'pnp'];
+const USE_FLAGS = { shared_attitude: 'used_by_shared_attitude', pnp: 'used_by_pnp' };
+
+function readPointLimit(value) {
+  if (value === 'all') return 'all';
+  return Number.isInteger(value) ? value : null;
+}
+
+// Localizer logs exist in two shapes:
+//  - per-technique: shared attitude and PnP pick their own marker subsets
+//    (matched_markers carry used_by_* flags, config has *_max_points), and a
+//    pose_correction block says whether published poses were corrected.
+//  - shared: one subset (config maximum_pose_points) for both techniques,
+//    published poses uncorrected.
+export function describeLocalizer(rawConfig, rawFrames = []) {
+  const markerGrid = isObject(rawConfig?.marker_grid) ? rawConfig.marker_grid : {};
+  const flagged = rawFrames.some((frame) => (frame?.blob_grid_localization?.matched_markers || [])
+    .some((marker) => isObject(marker) && (USE_FLAGS.pnp in marker || USE_FLAGS.shared_attitude in marker)));
+  const perTechnique = flagged
+    || 'pnp_max_points' in markerGrid || 'shared_attitude_max_points' in markerGrid
+    || rawFrames.some((frame) => isFiniteNumber(frame?.blob_grid_localization?.pnp_marker_count));
+  const correction = isObject(rawConfig?.pose_correction) ? rawConfig.pose_correction : null;
+  return {
+    markerSelection: perTechnique ? 'per-technique' : 'shared',
+    pointLimits: perTechnique
+      ? { shared_attitude: readPointLimit(markerGrid.shared_attitude_max_points), pnp: readPointLimit(markerGrid.pnp_max_points) }
+      : { shared_attitude: readPointLimit(markerGrid.maximum_pose_points), pnp: readPointLimit(markerGrid.maximum_pose_points) },
+    legacyMaximumPosePoints: readPointLimit(markerGrid.maximum_pose_points),
+    poseCorrection: correction
+      ? { supported: true, applied: correction.applied === true, file: correction.file ?? null, snapshot: isObject(correction.snapshot) ? correction.snapshot : null }
+      : { supported: false, applied: false, file: null, snapshot: null },
+  };
+}
+
+// Per matched marker: which pose techniques used it. Per-technique logs carry
+// explicit flags; shared logs fall back to each pose's used_marker_ids, and
+// to null (unknown) when even those are missing.
+function markerUsage(grid, poses) {
+  const markers = Array.isArray(grid?.matched_markers) ? grid.matched_markers : [];
+  // Marker IDs repeat across the grid, so used_marker_ids is a multiset: each
+  // logged ID claims one matched marker with that ID, in log order.
+  const remaining = {};
+  for (const technique of POSE_TECHNIQUES) {
+    const pose = poses.find((item) => item.kind === 'camera-world' && item.poseTechnique === technique && item.usedMarkerIds);
+    if (!pose) { remaining[technique] = null; continue; }
+    const counts = new Map();
+    for (const id of pose.usedMarkerIds) counts.set(id, (counts.get(id) || 0) + 1);
+    remaining[technique] = counts;
+  }
+  return markers.map((marker) => {
+    const usage = {};
+    for (const technique of POSE_TECHNIQUES) {
+      const flag = marker?.[USE_FLAGS[technique]];
+      if (typeof flag === 'boolean') { usage[technique] = flag; continue; }
+      const counts = remaining[technique];
+      if (!counts) { usage[technique] = null; continue; }
+      const left = counts.get(marker?.id) || 0;
+      usage[technique] = left > 0;
+      if (left > 0) counts.set(marker.id, left - 1);
+    }
+    return usage;
+  });
+}
+
+function techniqueMarkerCount(grid, poses, usage, technique) {
+  const logged = grid?.[`${technique}_marker_count`];
+  if (isFiniteNumber(logged)) return logged;
+  const pose = poses.find((item) => item.kind === 'camera-world' && item.poseTechnique === technique);
+  if (isFiniteNumber(pose?.markersUsed)) return pose.markersUsed;
+  if (usage.length && usage.every((item) => item[technique] !== null)) return usage.filter((item) => item[technique]).length;
+  return null;
+}
+
 export function createLogModel(raw, fileName = 'log.json') {
   if (!isObject(raw)) throw new Error('The log root must be a JSON object.');
 
@@ -299,6 +381,7 @@ export function createLogModel(raw, fileName = 'log.json') {
           ? grid.reprojection_rms_px
           : (isFiniteNumber(grid?.reprojection_error) ? grid.reprojection_error : null)));
     const status = frameStatus(safeFrame, primary);
+    const usage = markerUsage(grid, poses);
     return {
       index,
       raw: frame,
@@ -319,6 +402,8 @@ export function createLogModel(raw, fileName = 'log.json') {
         ? (grid.shared_memory_pose_accepted ?? grid.pose_valid) === true
         : Boolean(primary?.position),
       reprojectionError,
+      markerUsage: usage,
+      correctionApplied: poses.some((pose) => pose.correctionApplied === true),
       counts: {
         poses: poseRecords.length,
         blobs: Array.isArray(safeFrame.blobs) ? safeFrame.blobs.length : null,
@@ -329,9 +414,17 @@ export function createLogModel(raw, fileName = 'log.json') {
         candidates: isFiniteNumber(grid?.candidate_count) ? grid.candidate_count : null,
         matched: Array.isArray(grid?.matched_markers) ? grid.matched_markers.length : null,
         markersUsed: isFiniteNumber(primary?.raw?.markers_used) ? primary.raw.markers_used : null,
+        sharedAttitudeMarkers: techniqueMarkerCount(grid, poses, usage, 'shared_attitude'),
+        pnpMarkers: techniqueMarkerCount(grid, poses, usage, 'pnp'),
       },
     };
   });
+
+  const localizer = describeLocalizer(raw.config, rawFrames);
+  const correctedFrames = frames.filter((frame) => frame.correctionApplied).length;
+  if (localizer.poseCorrection.applied && !correctedFrames && frames.some((frame) => frame.poses.some((pose) => pose.kind === 'camera-world'))) {
+    warnings.push('Config reports a pose correction, but no pose record is marked corrected.');
+  }
 
   if (invalidFrameCount) warnings.push(`${invalidFrameCount} frame record${invalidFrameCount === 1 ? ' is' : 's are'} malformed; valid fields were kept.`);
 
@@ -379,6 +472,8 @@ export function createLogModel(raw, fileName = 'log.json') {
     poseMarkerIds,
     hasFiltered,
     hasPoseData: positionFrames.length > 0,
+    localizer,
+    correctedFrameCount: correctedFrames,
     timestampBasis: finiteTimes.some((value) => value > 1e9) ? 'epoch' : 'relative',
   };
 }

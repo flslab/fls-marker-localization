@@ -9,6 +9,12 @@ function PointLabel({ x, y, text, className, shape = 'circle' }) {
   );
 }
 
+// Ring per technique around each matched marker: inner = PnP, outer = SA.
+function usageClass(usage) {
+  if (!usage || (usage.pnp === null && usage.shared_attitude === null)) return 'point-matched';
+  return usage.pnp || usage.shared_attitude ? 'point-matched' : 'point-matched unused';
+}
+
 export default function ImagePlane({ model, frameIndex }) {
   const frame = model.frames[frameIndex];
   const [layers, setLayers] = useState({ blobs: true, decoded: true, relative: false, matched: true });
@@ -36,6 +42,13 @@ export default function ImagePlane({ model, frameIndex }) {
   }, [data]);
   const width = hasLoggedResolution ? Number(resolution[0]) : derivedExtent[0];
   const height = hasLoggedResolution ? Number(resolution[1]) : derivedExtent[1];
+  const usage = frame?.markerUsage || [];
+  const usageKnown = usage.some((item) => item.pnp !== null || item.shared_attitude !== null);
+  const usageCounts = usageKnown ? {
+    pnp: usage.filter((item) => item.pnp).length,
+    sa: usage.filter((item) => item.shared_attitude).length,
+    unused: usage.filter((item) => !item.pnp && !item.shared_attitude).length,
+  } : null;
   const toggle = (key) => setLayers((current) => ({ ...current, [key]: !current[key] }));
 
   return (
@@ -69,8 +82,10 @@ export default function ImagePlane({ model, frameIndex }) {
           <PointLabel key={`r-${index}`} x={marker.image_x} y={marker.image_y} text={`${marker.relative_row},${marker.relative_col}`} className={marker.accepted ? 'point-relative' : 'point-rejected'} shape="square" />
         ))}
         {layers.matched && data.matched.map((marker, index) => (
-          <g key={`m-${index}`} className="point-matched">
+          <g key={`m-${index}`} className={usageClass(usage[index])}>
             <circle cx={marker.image_x} cy={marker.image_y} r="10" />
+            {usage[index]?.pnp && <circle className="ring-pnp" cx={marker.image_x} cy={marker.image_y} r="14" />}
+            {usage[index]?.shared_attitude && <circle className="ring-sa" cx={marker.image_x} cy={marker.image_y} r="18" />}
             <text x={marker.image_x + 12} y={marker.image_y + 13}>
               {marker.grid_type === 'short_range'
                 ? `tile ${marker.tile_i},${marker.tile_j} · local ${marker.local_i},${marker.local_j}`
@@ -83,6 +98,13 @@ export default function ImagePlane({ model, frameIndex }) {
           <text x={width - 12} y={height - 12} textAnchor="end" className="sensor-label">{width} × {height} px</text>
         </>}
       </svg>
+      {layers.matched && usageCounts && data.matched.length > 0 && (
+        <div className="usage-legend" aria-label="Marker use by pose technique">
+          <span><i className="legend-ring-pnp" />PnP {usageCounts.pnp}</span>
+          <span><i className="legend-ring-sa" />SA {usageCounts.sa}</span>
+          {usageCounts.unused > 0 && <span><i className="legend-unused" />unused {usageCounts.unused}</span>}
+        </div>
+      )}
       {!hasLoggedResolution && <p className="resolution-note">Viewport derived from logged coordinates · sensor resolution unavailable</p>}
       {!data.blobs.length && !data.decoded.length && !data.matched.length && (
         <div className="plane-empty"><strong>No image-space detections</strong><span>This frame contains no logged blobs or marker tracks.</span></div>

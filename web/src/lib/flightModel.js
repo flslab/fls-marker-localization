@@ -1,3 +1,5 @@
+import { normalizePhysicalGrid } from './physicalTileCoverage.js';
+
 const EPSILON = 1e-9;
 
 const DEFAULT_OPTICS = Object.freeze({
@@ -328,6 +330,10 @@ function buildWindows(grid) {
 }
 
 function takeoffCandidates(grid) {
+  if (grid.physicalTiles) return grid.windows.map(window => ({
+    row: window.row, col: window.col, position: window.center.slice(0, 2), window,
+    tile: { i: window.row, j: window.col },
+  }));
   const tiles = Array.isArray(grid.shortRange?.tiles) ? grid.shortRange.tiles : [];
   if (tiles.length) {
     const candidates = tiles.map((tile) => {
@@ -519,6 +525,7 @@ export function stateAt(drone, time) {
 }
 
 export function footprintForPose(position, yaw, grid) {
+  yaw += grid.optics.yawOffset ?? 0;
   const height = Math.max(0, position[2] - grid.origin[2]);
   const halfX = height * grid.optics.halfXFactor;
   const halfY = height * grid.optics.halfYFactor;
@@ -586,8 +593,8 @@ function intervalMotionAcross(start, middle, end, cameraOffsetRadius) {
     ));
     const offsetMove = 2 * Math.sin(yaw / 2) * cameraOffsetRadius;
     return {
-      forward: maxAbsLocalProjection(dx, dy, middle.yaw, endpoint.yaw, 'forward') + offsetMove,
-      left: maxAbsLocalProjection(dx, dy, middle.yaw, endpoint.yaw, 'left') + offsetMove,
+      forward: maxAbsLocalProjection(dx, dy, middle.footprint.yaw, endpoint.footprint.yaw, 'forward') + offsetMove,
+      left: maxAbsLocalProjection(dx, dy, middle.footprint.yaw, endpoint.footprint.yaw, 'left') + offsetMove,
       yaw,
       halfX: Math.abs(endpoint.footprint.halfX - middle.footprint.halfX),
       halfY: Math.abs(endpoint.footprint.halfY - middle.footprint.halfY),
@@ -616,8 +623,8 @@ function windowStatusAcross(window, middle, intervalMotion) {
     window.center[1] - middle.footprint.center[1],
   ) > intervalMotion.centerReach + intervalMotion.footprintRadius + EPSILON) return 'invisible';
   const { minX, maxX, minY, maxY } = window.bounds;
-  const cos = Math.cos(middle.yaw);
-  const sin = Math.sin(middle.yaw);
+  const cos = Math.cos(middle.footprint.yaw);
+  const sin = Math.sin(middle.footprint.yaw);
   let alwaysVisible = true;
   for (const [x, y] of [[minX, minY], [minX, maxY], [maxX, minY], [maxX, maxY]]) {
     const dx = x - middle.footprint.center[0];
@@ -643,8 +650,8 @@ function cellStatusAcross(cell, middle, intervalMotion) {
   const dx = cell.position[0] - middle.footprint.center[0];
   const dy = cell.position[1] - middle.footprint.center[1];
   if (Math.hypot(dx, dy) > intervalMotion.centerReach + intervalMotion.footprintRadius + EPSILON) return 'invisible';
-  const cos = Math.cos(middle.yaw);
-  const sin = Math.sin(middle.yaw);
+  const cos = Math.cos(middle.footprint.yaw);
+  const sin = Math.sin(middle.footprint.yaw);
   const forward = dx * cos + dy * sin;
   const left = -dx * sin + dy * cos;
   const radius = Math.hypot(dx, dy);
@@ -863,10 +870,16 @@ function sampleTimes(drones, duration, grid, cameraOffset) {
   };
 }
 
-export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, takeoffOverrides = {}, rawCameraOffset = DEFAULT_CAMERA_OFFSET) {
+export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, takeoffOverrides = {}, rawCameraOffset, rawCameraConfig, planning = {}) {
   const mission = normalizeFlight(rawMission);
-  const grid = normalizeGrid(rawGrid);
-  const cameraOffset = vector(rawCameraOffset, 3, 'camera offset');
+  const cameraOverride = rawCameraOffset === undefined ? undefined : vector(rawCameraOffset, 3, 'camera offset');
+  const inputCamera = cameraOverride ? { ...rawCameraConfig,
+    camera_mount: { ...rawCameraConfig?.camera_mount, position_drone_flu_m: cameraOverride } } : rawCameraConfig;
+  const grid = planning.grid ?? (rawGrid?.schema === 'fls-marker-grid'
+    ? normalizePhysicalGrid(rawGrid, mission, inputCamera, takeoffOverrides)
+    : normalizeGrid(rawGrid));
+  const cameraOffset = vector(rawCameraOffset ?? (grid.physicalTiles
+    ? grid.cameraConfig.camera_mount.position_drone_flu_m : DEFAULT_CAMERA_OFFSET), 3, 'camera offset');
   for (const drone of mission.drones) {
     if (drone.target[2] <= grid.origin[2] + EPSILON) {
       throw new Error(`drones.${drone.id}.target[2] must be above the marker plane at z=${grid.origin[2]}.`);
@@ -913,7 +926,11 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
     supportedDuration: 0,
     intervalGaps: [],
   };
-  const recordRequirement = (indexes) => requirements.set(indexes.join(','), indexes);
+  const detailedRequirements = new Map();
+  const recordRequirement = (indexes, droneId, phase) => {
+    requirements.set(indexes.join(','), indexes);
+    if (planning.collect) detailedRequirements.set(`${droneId}/${phase}/${indexes.join(',')}`, { indexes, droneId, phase });
+  };
   for (const frame of frames) {
     for (const state of frame.drones) {
       state.observedCellKeys.forEach((key) => markObserved(key, frame.time));
@@ -929,7 +946,7 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
       coverage.eligibleSamples += 1;
       if (!state.visibleWindowIndexes.length) { coverage.unsupportedSamples += 1; continue; }
       coverage.supportedSamples += 1;
-      recordRequirement(state.visibleWindowIndexes);
+      recordRequirement(state.visibleWindowIndexes, state.id, state.phase);
     }
   }
   const candidateWindows = grid.windows.filter((window) => window.unique !== false);
@@ -1018,7 +1035,7 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
       }
       coverage.supportedIntervals += 1;
       coverage.supportedDuration += span;
-      recordRequirement(visible);
+      recordRequirement(visible, drone.id, middle.phase);
       return;
     }
     const geometryReach = intervalGeometryReach(intervalMotion);
@@ -1034,7 +1051,7 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
     if (geometryReach <= EPSILON && boundarySets.every((indexes) => indexes.length)) {
       coverage.supportedIntervals += 1;
       coverage.supportedDuration += span;
-      boundarySets.forEach(recordRequirement);
+      boundarySets.forEach(indexes => recordRequirement(indexes, drone.id, middle.phase));
       return;
     }
     coverage.unsupportedIntervals += 1;
@@ -1066,7 +1083,11 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
   if (new Set(homeWindowIndexes).size !== drones.length) {
     throw new Error('Every drone must have a distinct launch/landing window.');
   }
-  const solution = solveMinimumWindowCover([...requirements.values()], grid.windows.length, { preselected: homeWindowIndexes });
+  const explicit = planning.selected ?? (planning.collect ? grid.windows.map(w => w.index) : null);
+  const solution = explicit ? { selected: explicit, added: explicit.filter(i => !homeWindowIndexes.includes(i)), preselected: homeWindowIndexes, requirementCount: requirements.size, optimal: false } : solveMinimumWindowCover([...requirements.values()], grid.windows.length, {
+    preselected: homeWindowIndexes,
+    ...(grid.physicalTiles ? { maxMs: 2000, maxNodes: 1000000 } : {}),
+  });
   solution.feasible = coverage.unsupportedSamples === 0
     && coverage.unsupportedIntervals === 0
     && coverage.unsupportedBelowRangeSamples === 0
@@ -1091,7 +1112,9 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
     supportsFlight: routeWindowIndexes.has(index),
   }));
   const requiredCellKeys = [...new Set(requiredWindows.flatMap((window) => window.cells.map((cell) => cell.key)))];
-  const bounds = { ...grid.bounds };
+  const bounds = grid.physicalTiles
+    ? { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }
+    : { ...grid.bounds };
   for (const frame of frames) {
     for (const state of frame.drones) {
       for (const [x, y] of state.footprint.corners) {
@@ -1103,6 +1126,7 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
   const ambiguousWindowCount = grid.windows.filter((window) => window.unique === false).length;
   const unalignedFallbackHomes = drones.filter((drone) => !drone.homeTileKey && drone.homeAlignmentError > EPSILON);
   return {
+    ...(planning.collect ? { detailedRequirements: [...detailedRequirements.values()] } : {}),
     name: mission.name,
     grid,
     drones,
@@ -1127,6 +1151,10 @@ export function buildFlightModel(rawMission, rawGrid = DEFAULT_FLIGHT_GRID, take
     bounds,
     warnings: [
       ...mission.warnings,
+      ...(grid.physicalTiles ? ['Infinite candidate lattice anchored at world (0,0,0). Input tile selections, dimensions, and origin are ignored.',
+        'Geometric coverage requires one whole tile at the commanded yaw. It does not certify occlusion, association, detector candidate limits, or native point selection.',
+        'Vertical takeoff and landing use the assigned home MyGrid. This planner does not certify the MyGrid-to-HyperGrid handoff.',
+        ...(grid.cameraConfig.drone_calibration?.file ? ['Using the inline camera fields. Browser tools cannot resolve the configured per-drone calibration path; load the deployed camera profile to plan with it.'] : [])] : []),
       ...(ambiguousWindowCount ? [`${ambiguousWindowCount} repeated-signature windows were excluded from guaranteed relocalization.`] : []),
       ...(unalignedFallbackHomes.length ? [`${unalignedFallbackHomes.map((drone) => drone.id).join(', ')}: explicit launch XY is not centred on its nearest main-grid home window; vertical support is only a staging assumption.`] : []),
     ],

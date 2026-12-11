@@ -228,3 +228,125 @@ test('preserves metadata when frames are absent and flattens false/null/empty va
   const fields = flattenObject({ enabled: false, missing: null, empty: [] });
   assert.deepEqual(fields.map((field) => field.type), ['boolean', 'null', 'empty array']);
 });
+
+function techniquePoseRecord(technique, extra = {}) {
+  return {
+    camera_pose: true, source: 'blob_grid', pose_technique: technique, valid: true, accepted: true,
+    camera_position_world_flu_m: [0.1, 0.2, 0.9], camera_orientation_world_flu_rpy_rad: [0, 0, 0],
+    drone_position_world_flu_m: [0.1, 0.2, 0.95], drone_orientation_world_flu_rpy_rad: [0, 0, 0],
+    reprojection_rms_px: 0.3, ...extra,
+  };
+}
+
+const matchedMarker = (id, extra = {}) => ({ id, image_x: 10 * id, image_y: 20, map_row: id, map_col: 0, global_position: [-0.1 * id, 0, 0], ...extra });
+
+test('reads per-technique marker subsets and pose-correction fields from current localizer logs', () => {
+  const model = createLogModel({
+    args: {},
+    config: {
+      pose_correction: { applied: true, file: '~/.config/fls-localizer/pose_correction.json', snapshot: { schema_version: 1 } },
+      marker_grid: { shared_attitude_max_points: 4, pnp_max_points: 'all', shared_memory_pose_technique: 'pnp' },
+    },
+    frames: [{
+      time: 1, frame_id: 3,
+      poses: [
+        techniquePoseRecord('shared_attitude', {
+          markers_used: 1, used_marker_ids: [1], solver: 'shared_attitude_linear',
+          pose_correction_applied: true, grid_drone_position_m: [0.1, 0.2, 0.9],
+          grid_drone_orientation_quaternion_xyzw: [0, 0, 0, 1], drone_orientation_world_flu_quaternion_xyzw: [0, 0, 0, 1],
+        }),
+        techniquePoseRecord('pnp', {
+          markers_used: 2, used_marker_ids: [1, 2], solver: 'sqpnp',
+          pose_correction_applied: true, grid_drone_position_m: [0.11, 0.21, 0.91],
+        }),
+      ],
+      blob_grid_localization: {
+        status: 'tracking', pose_valid: true, shared_memory_pose_technique: 'pnp', shared_memory_pose_accepted: true,
+        accepted_marker_count: 3, shared_attitude_marker_count: 1, pnp_marker_count: 2,
+        matched_markers: [
+          matchedMarker(1, { used_by_shared_attitude: true, used_by_pnp: true }),
+          matchedMarker(2, { used_by_shared_attitude: false, used_by_pnp: true }),
+          matchedMarker(3, { used_by_shared_attitude: false, used_by_pnp: false }),
+        ],
+      },
+    }],
+  });
+  assert.equal(model.localizer.markerSelection, 'per-technique');
+  assert.deepEqual(model.localizer.pointLimits, { shared_attitude: 4, pnp: 'all' });
+  assert.equal(model.localizer.poseCorrection.applied, true);
+  assert.equal(model.correctedFrameCount, 1);
+  const frame = model.frames[0];
+  assert.equal(frame.correctionApplied, true);
+  assert.equal(frame.counts.sharedAttitudeMarkers, 1);
+  assert.equal(frame.counts.pnpMarkers, 2);
+  assert.equal(frame.counts.matched, 3);
+  assert.deepEqual(frame.markerUsage, [
+    { shared_attitude: true, pnp: true },
+    { shared_attitude: false, pnp: true },
+    { shared_attitude: false, pnp: false },
+  ]);
+  assert.equal(frame.primary.poseTechnique, 'pnp');
+  assert.equal(frame.primary.correctionApplied, true);
+  assert.deepEqual(frame.primary.gridDronePosition, [0.11, 0.21, 0.91]);
+  assert.equal(frame.primary.solver, 'sqpnp');
+  assert.deepEqual(frame.poses[0].droneQuaternion, [0, 0, 0, 1]);
+  assert.deepEqual(model.worldMarkers.length, 3);
+  assert.deepEqual(model.warnings, []);
+});
+
+test('keeps older shared-subset logs readable and derives per-technique use from pose marker ids', () => {
+  const model = createLogModel({
+    args: {},
+    config: { marker_grid: { maximum_pose_points: 6 } },
+    frames: [{
+      time: 1,
+      poses: [
+        techniquePoseRecord('shared_attitude', { markers_used: 2, used_marker_ids: [1, 2] }),
+        techniquePoseRecord('pnp', { markers_used: 2, used_marker_ids: [1, 2] }),
+      ],
+      blob_grid_localization: {
+        status: 'tracking', pose_valid: true, shared_memory_pose_technique: 'shared_attitude',
+        accepted_marker_count: 2, matched_markers: [matchedMarker(1), matchedMarker(2)],
+      },
+    }, {
+      time: 2,
+      poses: [],
+      blob_grid_localization: { status: 'lost', pose_valid: false, matched_markers: [matchedMarker(4)] },
+    }],
+  });
+  assert.equal(model.localizer.markerSelection, 'shared');
+  assert.deepEqual(model.localizer.pointLimits, { shared_attitude: 6, pnp: 6 });
+  assert.equal(model.localizer.poseCorrection.supported, false);
+  assert.equal(model.correctedFrameCount, 0);
+  const [tracked, lost] = model.frames;
+  assert.equal(tracked.correctionApplied, false);
+  assert.equal(tracked.primary.correctionApplied, null);
+  assert.equal(tracked.primary.gridDronePosition, null);
+  assert.equal(tracked.counts.sharedAttitudeMarkers, 2);
+  assert.equal(tracked.counts.pnpMarkers, 2);
+  assert.equal(tracked.counts.markersUsed, 2);
+  assert.deepEqual(tracked.markerUsage, [{ shared_attitude: true, pnp: true }, { shared_attitude: true, pnp: true }]);
+  const repeated = createLogModel({
+    args: {}, config: {},
+    frames: [{
+      poses: [techniquePoseRecord('pnp', { markers_used: 2, used_marker_ids: [0, 0] })],
+      blob_grid_localization: { status: 'tracking', pose_valid: true, matched_markers: [matchedMarker(0), matchedMarker(0), matchedMarker(0)] },
+    }],
+  });
+  assert.deepEqual(repeated.frames[0].markerUsage.map((item) => item.pnp), [true, true, false]);
+  assert.equal(repeated.frames[0].counts.pnpMarkers, 2);
+  // No pose records means use is unknown, not "unused".
+  assert.deepEqual(lost.markerUsage, [{ shared_attitude: null, pnp: null }]);
+  assert.equal(lost.counts.pnpMarkers, null);
+});
+
+test('flags a config that claims a correction when no pose was corrected', () => {
+  const model = createLogModel({
+    args: {},
+    config: { pose_correction: { applied: true, file: 'x.json', snapshot: null }, marker_grid: { pnp_max_points: 12, shared_attitude_max_points: 4 } },
+    frames: [{ poses: [techniquePoseRecord('pnp', { pose_correction_applied: false })], blob_grid_localization: { status: 'tracking', pose_valid: true, matched_markers: [] } }],
+  });
+  assert.deepEqual(model.localizer.pointLimits, { shared_attitude: 4, pnp: 12 });
+  assert.equal(model.frames[0].correctionApplied, false);
+  assert.match(model.warnings.join(' '), /pose correction/);
+});

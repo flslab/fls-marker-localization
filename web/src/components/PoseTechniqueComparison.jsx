@@ -44,7 +44,28 @@ const PROPERTIES = {
     subtitle: 'camera frame · metres',
     axes: AXES,
   },
+  // Only logs written with a pose correction carry the pre-correction pose.
+  gridDronePosition: {
+    label: 'Drone before correction',
+    field: 'gridDronePosition',
+    subtitle: 'grid frame · metres · uncorrected',
+    axes: AXES,
+    optional: true,
+  },
+  markersUsed: {
+    label: 'Markers used',
+    field: 'markersUsed',
+    subtitle: 'markers in each solve',
+    axes: [{ key: 'n', label: 'Markers', color: '#9df7c7' }],
+    scalar: true,
+    optional: true,
+  },
 };
+
+function propertyValue(pose, property, axisIndex) {
+  const value = pose?.[property.field];
+  return property.scalar ? value : value?.[axisIndex];
+}
 
 const TECHNIQUES = [
   { key: 'pnp', label: 'PnP' },
@@ -56,14 +77,25 @@ function techniquePose(frame, technique) {
 }
 
 export default function PoseTechniqueComparison({ frames, selectedIndex, onSelect }) {
-  const [propertyKey, setPropertyKey] = useState('dronePosition');
-  const property = PROPERTIES[propertyKey];
+  const [requestedKey, setPropertyKey] = useState('dronePosition');
+  const available = useMemo(() => Object.entries(PROPERTIES).filter(([, option]) => !option.optional
+    || frames.some((frame) => TECHNIQUES.some((technique) => {
+      const value = techniquePose(frame, technique.key)?.[option.field];
+      return value !== null && value !== undefined;
+    }))), [frames]);
+  const propertyKey = available.some(([key]) => key === requestedKey) ? requestedKey : 'dronePosition';
+  const corrected = useMemo(() => frames.some((frame) => frame.correctionApplied), [frames]);
+  const property = propertyKey === 'dronePosition' && corrected
+    ? { ...PROPERTIES.dronePosition, label: 'Published drone position', subtitle: 'corrected world FLU frame · metres' }
+    : (propertyKey === 'droneOrientation' && corrected
+      ? { ...PROPERTIES.droneOrientation, label: 'Published drone orientation', subtitle: 'corrected world FLU frame · radians' }
+      : PROPERTIES[propertyKey]);
   const techniqueSeries = useMemo(() => Object.fromEntries(TECHNIQUES.map((technique) => [
     technique.key,
     property.axes.map((axis, axisIndex) => ({
       ...axis,
       key: `${technique.key}-${property.field}-${axis.key}`,
-      get: (frame) => techniquePose(frame, technique.key)?.[property.field]?.[axisIndex],
+      get: (frame) => propertyValue(techniquePose(frame, technique.key), property, axisIndex),
     })),
   ])), [property]);
   const valueDomain = useMemo(() => {
@@ -89,7 +121,7 @@ export default function PoseTechniqueComparison({ frames, selectedIndex, onSelec
         <label className="plot-property-select">
           <span>Property</span>
           <select value={propertyKey} onChange={(event) => setPropertyKey(event.target.value)}>
-            {Object.entries(PROPERTIES).map(([key, option]) => <option key={key} value={key}>{option.label}</option>)}
+            {available.map(([key, option]) => <option key={key} value={key}>{option.label}</option>)}
           </select>
         </label>
       </div>

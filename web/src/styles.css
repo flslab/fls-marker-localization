@@ -702,6 +702,57 @@ tr:focus-visible {
   stroke-width: 2;
 }
 
+.point-matched circle.ring-pnp {
+  stroke: var(--cyan);
+  stroke-width: 1.5;
+}
+
+.point-matched circle.ring-sa {
+  stroke: var(--orange);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+
+.point-matched.unused circle {
+  stroke: #4f6a60;
+  stroke-dasharray: 2 2;
+}
+
+.point-matched.unused text {
+  fill: #6f857d;
+}
+
+.usage-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  display: flex;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 1px solid #294139;
+  border-radius: 5px;
+  background: rgba(8, 21, 18, .88);
+  font: 500 9px var(--mono);
+  color: #b7c9c2;
+}
+
+.usage-legend span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.usage-legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid;
+}
+
+.legend-ring-pnp { border-color: var(--cyan) !important; }
+.legend-ring-sa { border-color: var(--orange) !important; border-style: dashed !important; }
+.legend-unused { border-color: #4f6a60 !important; border-style: dotted !important; }
+
 .plane-empty {
   position: absolute;
   display: flex;
@@ -928,6 +979,28 @@ tr:focus-visible {
   font: 600 8px var(--mono);
   text-transform: uppercase;
   letter-spacing: .08em;
+}
+
+.pose-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -6px 0 8px;
+}
+
+.pose-tag {
+  padding: 2px 6px;
+  border: 1px solid #294139;
+  border-radius: 999px;
+  font: 500 8px var(--mono);
+  color: #9fb2aa;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+
+.pose-tag.corrected {
+  border-color: var(--mint);
+  color: var(--mint);
 }
 
 .pose-card h4,
@@ -1958,6 +2031,83 @@ tr:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.flight-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 20px 30px;
+  padding: 18px 28px 12px;
+  background: #0a1714;
+}
+
+.flight-techniques {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.flight-techniques legend,
+.flight-control-label {
+  display: block;
+  margin-bottom: 9px;
+  padding: 0;
+  color: var(--muted);
+  font: 600 9px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+}
+
+.flight-radio-group,
+.flight-config-controls > div,
+.flight-action-controls > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.flight-radio-group { gap: 2px; }
+
+.flight-radio-group label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: #8ea09a;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.flight-radio-group label:has(input:focus-visible) {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.flight-techniques:disabled label { opacity: .38; cursor: default; }
+
+.flight-radio-group small {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.flight-action-controls { margin-left: auto; }
+.flight-technique-status {
+  margin: 0;
+  padding: 0 28px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #0a1714;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+@media (max-width: 800px) {
+  .flight-controls { padding: 16px; gap: 18px; }
+  .flight-action-controls { margin-left: 0; }
+  .flight-technique-status { padding: 0 16px 14px; }
 }
 
 .flight-range-banner {

@@ -5,13 +5,27 @@ import {
   Pause, Play, RotateCcw, SkipBack, SkipForward,
 } from 'lucide-react';
 import { buildFlightModel, DEFAULT_CAMERA_OFFSET, DEFAULT_FLIGHT_GRID, normalizeGrid } from '../lib/flightModel.js';
+import { physicalTileConfig, physicalCameraConfig, exportPhysicalTileGrid } from '../lib/physicalTileCoverage.js';
+import tileDefault from '../../../high_rate_localizer/config/hypergrid-mygrid-4x4.json';
+import cameraDefault from '../../../high_rate_localizer/config/localizer.json';
 
 const format = (value, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : '—';
 const supportPercent = (model) => !model.solution.feasible && model.coverage.supportRate >= 0.9995
   ? '<100%'
   : `${(model.coverage.supportRate * 100).toFixed(1)}%`;
 const svgPoints = (points) => points.map(([x, y]) => `${x},${-y}`).join(' ');
-const BUILT_IN_GRID = { name: 'marker_grid_20x20_h.json', raw: DEFAULT_FLIGHT_GRID, builtIn: true };
+const BUILT_IN_GRID = { name: 'HyperGrid tile geometry (infinite lattice)', raw: tileDefault, builtIn: true };
+const LEGACY_GRID = { name: 'Legacy marker_grid_20x20_h.json', raw: DEFAULT_FLIGHT_GRID, builtIn: true };
+
+function downloadGrid(model) {
+  const blob = new Blob([`${JSON.stringify((model.jointExport ?? exportPhysicalTileGrid(model)), null, 2)}\n`], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${model.name.replace(/[^a-z0-9_-]/gi, '_')}_hypergrid.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function nearestFrameIndex(frames, time) {
   let low = 0;
@@ -58,7 +72,7 @@ function FlightScene({ model, frameIndex }) {
   ]));
 
   return (
-    <svg className="flight-scene" viewBox={viewBox} role="img" aria-label={`Top-down swarm flight, launch and landing spots, accumulated camera coverage, marker grid, and ${model.solution.feasible && model.solution.optimal ? 'minimum required' : 'selected support'} windows`}>
+    <svg className="flight-scene" viewBox={viewBox} role="img" aria-label={`Top-down swarm flight, launch and landing spots, accumulated camera coverage, marker grid, and ${model.solution.feasible && model.solution.optimal ? 'minimum required' : 'selected support'} ${model.grid.physicalTiles ? 'tiles' : 'windows'}`}>
       <defs>
         <pattern id="floor-grid" width={model.grid.spacing} height={model.grid.spacing} patternUnits="userSpaceOnUse">
           <path d={`M ${model.grid.spacing} 0 L 0 0 0 ${model.grid.spacing}`} className="flight-floor-grid" />
@@ -93,7 +107,10 @@ function FlightScene({ model, frameIndex }) {
       {model.drones.map((drone) => <polyline key={`trace-${drone.id}`} points={svgPoints(pathByDrone.get(drone.id))} className="flight-path traced" style={{ '--drone-color': drone.color }} />)}
 
       {model.requiredWindows.map((window) => {
-        const { minX, maxX, minY, maxY } = window.bounds;
+        const { minX, maxX, minY, maxY } = model.grid.physicalTiles ? {
+          minX: window.center[0] - model.grid.pitch / 2, maxX: window.center[0] + model.grid.pitch / 2,
+          minY: window.center[1] - model.grid.pitch / 2, maxY: window.center[1] + model.grid.pitch / 2,
+        } : window.bounds;
         return (
           <g key={`required-${window.key}`} className={`flight-window${window.homeDroneIds.length ? ' home' : ''}${activeWindows.has(window.key) ? ' active' : ''}`}>
             <rect x={minX} y={-maxY} width={maxX - minX} height={maxY - minY} />
@@ -185,7 +202,8 @@ function FlightTransport({ model, frameIndex, setFrameIndex, playing, setPlaying
   );
 }
 
-function FlightInspector({ model, frame, setCameraOffset }) {
+function FlightInspector({ model, frame, setCameraOffset, defaultCameraOffset }) {
+  const unit = model.grid.physicalTiles ? 'tile' : 'window';
   const cameraOffsetInput = (axis) => {
     const displayed = Number(model.cameraOffset[axis].toFixed(4));
     return <input
@@ -228,26 +246,27 @@ function FlightInspector({ model, frame, setCameraOffset }) {
 
         <section className="flight-takeoff-editor">
           <div className="flight-section-title"><div><span className="eyebrow">AUTO-PLACED</span><h3>Launch / landing spots</h3></div></div>
-          <p>Each drone owns one distinct home window and returns to the same computed body XY after its waypoints. {model.grid.shortRange?.tiles?.length ? 'Its short-range tile supports the vertical phases.' : 'Without configured short-range tiles, that vertical support remains a staging assumption.'}</p>
+          <p>Each drone owns one distinct home {unit} and returns to the same computed body XY after its waypoints. {model.grid.shortRange?.tiles?.length ? 'Its short-range tile supports the vertical phases.' : 'Without configured short-range tiles, that vertical support remains a staging assumption.'}</p>
           <div role="list" aria-label="Computed launch and landing homes">
-            {model.drones.map((drone) => <div className="home-row" key={drone.id} role="listitem" aria-label={`${drone.id}, body X ${format(drone.takeoff[0], 3)} metres, Y ${format(drone.takeoff[1], 3)} metres, home window ${drone.homeWindowKey}`}><b style={{ '--drone-color': drone.color }}>{drone.id}</b><code>{format(drone.takeoff[0], 3)}, {format(drone.takeoff[1], 3)}</code><span>↺ window {drone.homeWindowKey}</span></div>)}
+            {model.drones.map((drone) => <div className="home-row" key={drone.id} role="listitem" aria-label={`${drone.id}, body X ${format(drone.takeoff[0], 3)} metres, Y ${format(drone.takeoff[1], 3)} metres, home ${unit} ${drone.homeWindowKey}`}><b style={{ '--drone-color': drone.color }}>{drone.id}</b><code>{format(drone.takeoff[0], 3)}, {format(drone.takeoff[1], 3)}</code><span>↺ {unit} {drone.homeWindowKey}</span></div>)}
           </div>
         </section>
 
         <section className="flight-camera-offset">
-          <div className="flight-section-title"><div><span className="eyebrow">CAMERA EXTRINSIC</span><h3>Camera centre offset</h3></div><button onClick={() => setCameraOffset([...DEFAULT_CAMERA_OFFSET])}><RotateCcw size={12} /> Default</button></div>
-          <p>Drone-frame FLU metres, rotated into the world by SFL yaw. Defaults to the current Lightbender orchestrator launch setting.</p>
+          <div className="flight-section-title"><div><span className="eyebrow">CAMERA EXTRINSIC</span><h3>Camera centre offset</h3></div><button onClick={() => setCameraOffset([...defaultCameraOffset])}><RotateCcw size={12} /> Reset</button></div>
+          <p>Drone-frame FLU metres, rotated into the world by SFL yaw. Physical tile plans use the loaded camera configuration.</p>
           <div className="camera-offset-row">{['X', 'Y', 'Z'].map((axis, index) => <label key={axis}>{axis}{cameraOffsetInput(index)}</label>)}</div>
         </section>
 
         <section className="flight-window-list">
-          <div className="flight-section-title"><div><span className="eyebrow">CONSTRAINED SET COVER</span><h3>{supported ? 'Required installation windows' : 'Partial installation windows'}</h3></div><strong>{model.requiredWindows.length}</strong></div>
+          <div className="flight-section-title"><div><span className="eyebrow">CONSTRAINED SET COVER</span><h3>{supported ? `Required installation ${unit}s` : `Partial installation ${unit}s`}</h3></div><strong>{model.requiredWindows.length}</strong></div>
           <p>{model.solution.feasible
-            ? (model.solution.optimal ? 'Minimum certified for these assigned homes' : 'Best cover found before the solver limit')
-            : 'No window set supports the full route; showing its home windows and supportable portions'} · {model.solution.preselected.length} home + {model.solution.added.length} additional · {model.solution.requirementCount} flight constraints · {model.requiredCellKeys.length} main-grid markers{model.grid.shortRange?.tiles?.length ? '; short-range tile markers are separate' : ''}.</p>
-          <div className="window-rows" role="list" aria-label={supported ? 'Required installation windows' : 'Partial installation windows'}>
+            ? (model.solution.optimal ? (model.jointExport ? 'Overall minimum certified for this visibility model' : 'Minimum certified for these assigned homes') : 'Best cover found before the solver limit')
+            : `No ${unit} set supports the full route; showing its homes and supportable portions`} · {model.solution.preselected.length} home + {model.solution.added.length} additional · {model.solution.requirementCount} flight constraints · {model.requiredCellKeys.length} main-grid markers{model.grid.shortRange?.tiles?.length ? '; short-range tile markers are separate' : ''}.</p>
+          <div className="window-rows" role="list" aria-label={supported ? `Required installation ${unit}s` : `Partial installation ${unit}s`}>
             {model.requiredWindows.map((window) => {
               const purpose = window.homeDroneIds.length ? `${window.homeDroneIds.join(', ')} home${window.supportsFlight ? ' and flight' : ''}` : 'flight';
+              if (model.grid.physicalTiles) return <div key={window.key} className="window-row" role="listitem" aria-label={`Tile ${window.row}, ${window.col}, ${purpose}`}><span>X {window.row}</span><span>Y {window.col}</span><code>4 static dots</code><em>{purpose}</em></div>;
               const signature = window.signature?.join(' · ') ?? 'IDs unavailable';
               return <div key={window.key} className="window-row" role="listitem" aria-label={`Rows ${window.row} through ${window.row + model.grid.windowSize - 1}, columns ${window.col} through ${window.col + model.grid.windowSize - 1}, marker IDs ${window.signature?.join(', ') ?? 'unavailable'}, ${purpose}`}><span>r{window.row}–{window.row + model.grid.windowSize - 1}</span><span>c{window.col}–{window.col + model.grid.windowSize - 1}</span><code title={signature}>{signature}</code><em>{window.homeDroneIds.length ? `${window.homeDroneIds.join(', ')} home${window.supportsFlight ? ' + flight' : ''}` : 'flight'}</em></div>;
             })}
@@ -269,20 +288,60 @@ function FlightInspector({ model, frame, setCameraOffset }) {
 export default function FlightPlanner({ source, onOpenSfl }) {
   const [gridSource, setGridSource] = useState(BUILT_IN_GRID);
   const [gridError, setGridError] = useState('');
-  const [cameraOffset, setCameraOffset] = useState([...DEFAULT_CAMERA_OFFSET]);
+  const [jointPlan, setJointPlan] = useState(null);
+  const [jointBusy, setJointBusy] = useState(false);
+  const [technique, setTechnique] = useState('fixed');
+  const [revision, setRevision] = useState(0);
+  const [cameraOffset, setCameraOffset] = useState([...cameraDefault.camera_mount.position_drone_flu_m]);
+  const [cameraSource, setCameraSource] = useState({ name: 'localizer.json (inline camera)', raw: cameraDefault });
   const [frameIndex, setFrameIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const gridInputRef = useRef(null);
+  const cameraInputRef = useRef(null);
   const parsedMission = useMemo(() => {
     try { return { raw: loadYaml(source.text), error: '' }; }
     catch (error) { return { raw: null, error: `Could not parse SFL YAML: ${error.message}` }; }
   }, [source]);
+  const inputKey = JSON.stringify([parsedMission.raw, gridSource.raw, cameraSource.raw, cameraOffset]);
+  const activeJoint = technique === 'joint' && jointPlan?.key === inputKey ? jointPlan.result : null;
+  const chooseTechnique = value => {
+    setTechnique(value); setGridError('');
+    if(value === 'legacy' && gridSource.raw.schema === 'fls-marker-grid') {
+      setGridSource(LEGACY_GRID); setCameraOffset([...DEFAULT_CAMERA_OFFSET]);
+    } else if(value !== 'legacy' && gridSource.raw.schema !== 'fls-marker-grid') {
+      setGridSource(BUILT_IN_GRID); setCameraOffset([...cameraSource.raw.camera_mount.position_drone_flu_m]);
+    }
+  };
+  const solveJoint = async () => {
+    setJointBusy(true); setGridError('');
+    try {
+      const response = await fetch('/api/joint-tiles', {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({mission:parsedMission.raw,grid:gridSource.raw,camera:{...cameraSource.raw,
+          camera_mount:{...cameraSource.raw.camera_mount,position_drone_flu_m:cameraOffset}}})});
+      const result = await response.json();
+      if(!response.ok) throw new Error(result.error || 'Joint solving requires the local Gurobi service.');
+      setJointPlan({key:inputKey,result});
+    } catch(e) {setGridError(e instanceof TypeError
+      ? 'The local Gurobi server could not be reached. In the web folder, run npm run dev:gurobi, then reload http://localhost:5173 and try again.'
+      : e.message);} finally {setJointBusy(false);}
+  };
   const result = useMemo(() => {
     if (parsedMission.error) return { model: null, error: parsedMission.error };
-    try { return { model: buildFlightModel(parsedMission.raw, gridSource.raw, {}, cameraOffset), error: '' }; }
+    try {
+      if(activeJoint) {
+        const base = buildFlightModel(parsedMission.raw, gridSource.raw, {}, cameraOffset, cameraSource.raw, {collect:true});
+        const homes = Object.fromEntries(activeJoint.grid.flight_coverage.homes.map(h=>[h.drone,h.body_xy_m]));
+        const keys = new Set(activeJoint.grid.mygrid.tiles.map(t=>`${t.i}:${t.j}`));
+        const model = buildFlightModel(parsedMission.raw, gridSource.raw, homes, cameraOffset, cameraSource.raw,
+          {grid:base.grid, selected:base.grid.windows.filter(w=>keys.has(w.key)).map(w=>w.index)});
+        model.jointExport = activeJoint.grid; model.solution.optimal = activeJoint.certificate.overallMinimum;
+        return {model,error:''};
+      }
+      return { model: buildFlightModel(parsedMission.raw, gridSource.raw, {}, cameraOffset, cameraSource.raw), error: '' };
+    }
     catch (error) { return { model: null, error: error.message || 'Could not model this flight.' }; }
-  }, [parsedMission, gridSource, cameraOffset]);
+  }, [parsedMission, gridSource, cameraOffset, cameraSource, activeJoint, revision]);
 
   useEffect(() => { setFrameIndex(0); setPlaying(false); }, [result.model]);
   useEffect(() => {
@@ -300,10 +359,26 @@ export default function FlightPlanner({ source, onOpenSfl }) {
     if (!file) return;
     try {
       const raw = JSON.parse(await file.text());
-      normalizeGrid(raw);
+      if (raw.schema === 'fls-marker-grid') physicalTileConfig(raw);
+      else normalizeGrid(raw);
+      if ((raw.schema === 'fls-marker-grid') !== (gridSource.raw.schema === 'fls-marker-grid')) {
+        setCameraOffset(raw.schema === 'fls-marker-grid' ? [...cameraSource.raw.camera_mount.position_drone_flu_m] : [...DEFAULT_CAMERA_OFFSET]);
+      }
       setGridSource({ name: file.name, raw, builtIn: false });
+      setTechnique(raw.schema === 'fls-marker-grid' ? (technique === 'legacy' ? 'fixed' : technique) : 'legacy');
       setGridError('');
     } catch (error) { setGridError(`Grid not loaded: ${error.message}`); }
+  };
+
+  const openCamera = async (file) => {
+    if (!file) return;
+    try {
+      const raw = JSON.parse(await file.text());
+      const config = physicalCameraConfig(raw);
+      setCameraSource({ name: file.name, raw: config });
+      setCameraOffset([...config.camera_mount.position_drone_flu_m]);
+      setGridError('');
+    } catch (error) { setGridError(`Camera not loaded: ${error.message}`); }
   };
 
   if (!result.model) {
@@ -319,31 +394,56 @@ export default function FlightPlanner({ source, onOpenSfl }) {
         <div className="flight-stats">
           <div><span>Drones</span><strong>{model.drones.length}</strong></div>
           <div><span>Duration</span><strong>{format(model.duration, 2)} s</strong></div>
-          <div><span>Observed cells</span><strong>{model.observedCellKeys.length}</strong></div>
-          <div><span>{model.solution.feasible ? 'Required windows' : 'Partial windows'}</span><strong>{model.requiredWindows.length}</strong></div>
+          <div><span>Observed markers</span><strong>{model.observedCellKeys.length}</strong></div>
+          <div><span>{model.grid.physicalTiles ? (model.solution.feasible ? 'Required tiles' : 'Partial tiles') : (model.solution.feasible ? 'Required windows' : 'Partial windows')}</span><strong>{model.requiredWindows.length}</strong></div>
           <div><span>Main-grid support</span><strong>{supportPercent(model)}</strong></div>
         </div>
-        <div className="flight-run-actions">
-          <button className="plain-button inline" onClick={() => gridInputRef.current?.click()}><Grid3X3 size={14} /> Grid JSON</button>
-          <input ref={gridInputRef} hidden type="file" accept="application/json,.json" onChange={(event) => { openGrid(event.target.files?.[0]); event.target.value = ''; }} />
+      </div>
+      <div className="flight-controls">
+        <fieldset className="flight-techniques" disabled={jointBusy}>
+          <legend>Technique</legend>
+          <div className="segmented flight-radio-group">
+            {[['fixed','Fixed homes'],['joint','Joint homes + tiles','Gurobi'],['legacy','Legacy windows']].map(([value,label,detail]) =>
+              <label key={value} className={technique === value ? 'selected' : ''}>
+                <input className="visually-hidden" aria-label={detail ? `${label} (${detail})` : label} type="radio" name="flight-technique" value={value} checked={technique === value} onChange={()=>chooseTechnique(value)} />
+                <span>{label}{detail && <small>{detail}</small>}</span>
+              </label>)}
+          </div>
+        </fieldset>
+        <div className="flight-config-controls">
+          <span className="flight-control-label">Configuration files</span>
+          <div>
+            <button className="plain-button inline" disabled={jointBusy} onClick={() => gridInputRef.current?.click()}><FolderOpen size={14} /> Browse grid…</button>
+            <input ref={gridInputRef} hidden type="file" accept="application/json,.json" onChange={(event) => { openGrid(event.target.files?.[0]); event.target.value = ''; }} />
+            <button className="plain-button inline" onClick={() => cameraInputRef.current?.click()} disabled={!model.grid.physicalTiles || jointBusy}><FolderOpen size={14} /> Browse camera…</button>
+            <input ref={cameraInputRef} hidden type="file" accept="application/json,.json" onChange={(event) => { openCamera(event.target.files?.[0]); event.target.value = ''; }} />
+          </div>
+        </div>
+        <div className="flight-action-controls">
+          <span className="flight-control-label">Actions</span>
+          <div>
+            <button className="open-button" disabled={jointBusy} onClick={()=>{if(technique === 'joint') solveJoint(); else {setGridError('');setRevision(v=>v+1);}}}>{jointBusy ? 'Computing…' : 'Compute layout'}</button>
+            <button className="plain-button inline" disabled={jointBusy || !model.grid.physicalTiles || !model.solution.feasible || (technique === 'joint' && !activeJoint)} onClick={() => { try { downloadGrid(model); } catch (error) { setGridError(error.message); } }}>Download grid</button>
+          </div>
         </div>
       </div>
+      <p className="flight-technique-status" role="status">{jointBusy ? 'Optimizing homes and tiles with Gurobi…' : technique === 'joint' ? (activeJoint ? 'Showing the joint Gurobi result.' : 'Joint technique selected. Compute layout to replace the displayed fixed-home result.') : technique === 'legacy' ? 'Showing the legacy window calculation.' : 'Showing the fixed-home tile calculation.'}</p>
       {(gridError || model.coverage.shortRangeTakeoffDuration > 0) && <div className={gridError ? 'error-banner flight-banner' : 'flight-range-banner'} role={gridError ? 'alert' : undefined}>
-        {gridError ? <><AlertTriangle size={14} /><span>{gridError}</span><button onClick={() => setGridError('')}>Dismiss</button></> : <><Grid3X3 size={14} /><span>{gridSource.name} · {model.grid.rows}×{model.grid.cols} at {format(model.grid.spacing, 3)} m · {hasShortRangeTiles ? 'vertical launch and landing use assigned short-range tiles' : 'vertical launch and landing are reserved at main-window homes'}; each horizontal return-to-home leg is certified on the main grid.</span></>}
+        {gridError ? <><AlertTriangle size={14} /><span>{gridError}</span><button onClick={() => setGridError('')}>Dismiss</button></> : <><Grid3X3 size={14} /><span>{gridSource.name} · {model.grid.physicalTiles ? `infinite candidates at ${format(model.grid.pitch, 3)} m tile pitch · ${cameraSource.name}` : `${model.grid.rows}×${model.grid.cols} markers at ${format(model.grid.spacing, 3)} m`} · {hasShortRangeTiles ? 'vertical launch and landing use assigned short-range tiles' : 'vertical launch and landing are reserved at main-window homes'}; each horizontal return-to-home leg is checked on the main grid.</span></>}
       </div>}
       <div className="flight-workspace">
         <div className="panel flight-stage-panel">
           <div className="panel-head">
             <div><span className="eyebrow">FLOOR OBSERVATION</span><h1>Swarm coverage trace</h1></div>
-            <div className="flight-legend"><span><i className="legend-observed" />observed cell</span><span><i className="legend-home-window" />home window</span><span><i className="legend-required-window" />additional window</span><span><i className="legend-takeoff" />launch / landing</span></div>
+            <div className="flight-legend"><span><i className="legend-observed" />observed marker</span><span><i className="legend-home-window" />home {model.grid.physicalTiles ? 'tile' : 'window'}</span><span><i className="legend-required-window" />additional {model.grid.physicalTiles ? 'tile' : 'window'}</span><span><i className="legend-takeoff" />launch / landing</span></div>
           </div>
           <div className="flight-stage"><FlightScene model={model} frameIndex={frameIndex} /></div>
           <FlightTransport {...{ model, frameIndex, setFrameIndex, playing, setPlaying, speed, setSpeed }} />
         </div>
-        <FlightInspector model={model} frame={frame} setCameraOffset={setCameraOffset} />
+        <FlightInspector model={model} frame={frame} setCameraOffset={setCameraOffset} defaultCameraOffset={model.grid.physicalTiles ? cameraSource.raw.camera_mount.position_drone_flu_m : DEFAULT_CAMERA_OFFSET} />
       </div>
       <div className="flight-method-note">
-        <CheckCircle2 size={14} /> Down-facing pinhole footprint from grid intrinsics · camera offset {model.cameraOffset.map((value) => format(value, 3)).join(', ')} m FLU · {model.frames.length.toLocaleString()} adaptive samples plus continuous between-sample certification · one distinct home window per drone plus solver-selected additional windows for every in-range outbound, waypoint, and return leg · SFL yaw uses controller radians · waypoint 0 is the animation start pose.
+        <CheckCircle2 size={14} /> {model.grid.physicalTiles ? 'Calibrated ROI footprint on an infinite tile lattice' : 'Down-facing pinhole footprint from grid intrinsics'} · camera offset {model.cameraOffset.map((value) => format(value, 3)).join(', ')} m FLU · {model.frames.length.toLocaleString()} adaptive samples plus continuous between-sample checks · one distinct home {model.grid.physicalTiles ? 'tile' : 'window'} per drone plus solver-selected additional {model.grid.physicalTiles ? 'tiles' : 'windows'} for every in-range outbound, waypoint, and return leg · SFL yaw uses controller radians · waypoint 0 is the animation start pose.
       </div>
     </section>
   );
