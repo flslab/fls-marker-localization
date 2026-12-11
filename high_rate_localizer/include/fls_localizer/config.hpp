@@ -3,6 +3,7 @@
 #include "fls_localizer/types.hpp"
 
 #include <filesystem>
+#include <limits>
 #include <opencv2/core.hpp>
 #include <string>
 
@@ -45,9 +46,15 @@ struct ProcessingCropConfig {
   int height = 0;
 };
 
+// Point limits use kAllPosePoints for "all" (every associated marker).
+inline constexpr std::size_t kAllPosePoints =
+    std::numeric_limits<std::size_t>::max();
+
 struct TrackingConfig {
   PnpSolver pnp_solver = PnpSolver::Sqpnp;
-  std::size_t maximum_pose_points = 16;
+  // Center-nearest correspondences used by each technique.
+  std::size_t shared_attitude_max_points = 4;
+  std::size_t pnp_max_points = kAllPosePoints;
   double pose_point_hysteresis_px = 10.0;
   double initial_distance_m = 0.045;
   double maximum_reprojection_error_px = 5.0;
@@ -76,6 +83,24 @@ struct DroneCalibration {
   std::string snapshot_json = "{}";
 };
 
+// Optional per-technique output corrections fitted against Vicon with the
+// configured (designed) mount; see pose_correction/README.md.
+//   published PnP:  T_WO = A * T_GO_pnp * B_pnp
+//   SA solve:       R_GO = A_R^T * R_W_fc * C ; lever = mount + t_sa ;
+//   published SA:   p_W = A * p_GO,  attitude = R_W_fc (unchanged)
+// A maps the marker-grid frame G into the published world W.
+struct PoseCorrection {
+  std::filesystem::path file;
+  bool applied = false;
+  std::string snapshot_json = "{}";
+  cv::Matx33d world_rotation = cv::Matx33d::eye();
+  cv::Vec3d world_translation{0.0, 0.0, 0.0};
+  cv::Matx33d pnp_body_rotation = cv::Matx33d::eye();
+  cv::Vec3d pnp_body_translation{0.0, 0.0, 0.0};
+  cv::Matx33d sa_attitude_rotation = cv::Matx33d::eye();
+  cv::Vec3d sa_lever_correction{0.0, 0.0, 0.0};
+};
+
 struct ApplicationConfig {
   CameraConfig camera;
   CalibrationConfig calibration;
@@ -87,6 +112,7 @@ struct ApplicationConfig {
                                        0.0, 0.0,  0.0, -1.0};
   cv::Vec3d camera_position_drone_flu{0.0, 0.0, 0.0};
   DroneCalibration drone_calibration;
+  PoseCorrection pose_correction;
   std::filesystem::path grid_file;
   std::string shared_memory_name = "/fls_localizer_v3";
   PoseTechnique shared_memory_pose_technique = PoseTechnique::SharedAttitude;

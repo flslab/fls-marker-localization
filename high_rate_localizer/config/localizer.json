@@ -13,6 +13,9 @@
   "drone_calibration": {
     "file": "~/.config/fls-localizer/calibration.json"
   },
+  "pose_correction": {
+    "file": "~/.config/fls-localizer/pose_correction.json"
+  },
   "calibration": {
     "camera_matrix": [
       [
@@ -79,7 +82,8 @@
   },
   "tracking": {
     "pnp_solver": "ippe",
-    "maximum_pose_points": 4,
+    "shared_attitude_max_points": 4,
+    "pnp_max_points": "all",
     "pose_point_hysteresis_px": 10.0,
     "initial_distance_m": 0.045,
     "maximum_reprojection_error_px": 5.0,

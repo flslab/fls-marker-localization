@@ -4,6 +4,7 @@
 #include "fls_localizer/types.hpp"
 
 #include <opencv2/core.hpp>
+#include <array>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -27,10 +28,23 @@ public:
   PoseSolution solveWithAttitude(const std::vector<MatchedPoint> &matches,
                                  const cv::Vec4d &drone_quaternion_xyzw) const;
 
+  // Center-nearest subset for one technique, with per-technique hysteresis.
+  std::vector<MatchedPoint>
+  selectMatches(const std::vector<MatchedPoint> &matches,
+                PoseTechnique technique, bool apply_hysteresis = true) const;
   std::vector<MatchedPoint>
   selectMatchesForPnp(const std::vector<MatchedPoint> &matches,
-                      bool apply_hysteresis = true) const;
-  void rememberSelection(const std::vector<MatchedPoint> &matches);
+                      bool apply_hysteresis = true) const {
+    return selectMatches(matches, PoseTechnique::Pnp, apply_hysteresis);
+  }
+  std::vector<MatchedPoint>
+  selectMatchesForSharedAttitude(const std::vector<MatchedPoint> &matches,
+                                 bool apply_hysteresis = true) const {
+    return selectMatches(matches, PoseTechnique::SharedAttitude,
+                         apply_hysteresis);
+  }
+  void rememberSelection(const std::vector<MatchedPoint> &matches,
+                         PoseTechnique technique = PoseTechnique::Pnp);
   void resetSelection();
 
   cv::Matx33d
@@ -60,18 +74,24 @@ private:
   PoseSolution makeSolution(const cv::Matx33d &world_to_camera,
                             const cv::Vec3d &translation,
                             const cv::Matx33d &drone_to_world,
+                            const cv::Vec3d &camera_position_drone,
                             std::string solver, double reprojection_rms) const;
+  // Grid-frame drone attitude used by shared attitude: A_R^T * R_W_fc * C.
+  std::optional<cv::Matx33d>
+  sharedAttitudeDroneToGrid(const cv::Vec4d &drone_quaternion_xyzw) const;
 
   cv::Mat camera_matrix_;
   cv::Mat distortion_;
   PnpSolver pnp_solver_;
-  std::size_t maximum_pose_points_;
+  std::size_t shared_attitude_max_points_;
+  std::size_t pnp_max_points_;
   double pose_point_hysteresis_px_;
   cv::Point2f frame_center_;
   cv::Matx33d camera_to_drone_;
   cv::Vec3d camera_position_drone_;
+  PoseCorrection correction_;
   using MarkerKey = std::tuple<int, int, int, int, int, int, int>;
-  std::set<MarkerKey> previous_pose_points_;
+  std::array<std::set<MarkerKey>, 2> previous_pose_points_;
 };
 
 } // namespace flsloc

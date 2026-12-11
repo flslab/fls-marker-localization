@@ -315,7 +315,8 @@ public:
     block.frame_id = result.frame_id;
     block.timestamp = result.timestamp;
     block.initial_pose_generation = result.initial_pose_generation;
-    block.feature_count = static_cast<std::uint16_t>(result.matched.size());
+    // The PnP feature count gates the controller's PnP yaw correction.
+    block.feature_count = static_cast<std::uint16_t>(result.pnp_matched.size());
     block.state = static_cast<std::uint8_t>(result.state);
     block.pose_source = static_cast<std::uint8_t>(result.source);
     block.mygrid_request = static_cast<std::uint8_t>(result.mygrid_request);
@@ -339,7 +340,7 @@ public:
       block.yaw_error = static_cast<float>(yaw_error);
       block.pnp_reprojection_rms =
           static_cast<float>(pnp.reprojection_rms);
-      block.pnp_image_span_px = imageSpan(result.matched);
+      block.pnp_image_span_px = imageSpan(result.pnp_matched);
       block.yaw_error_valid = 1;
     }
     if (pose.accepted) {

@@ -40,7 +40,8 @@ flsloc::ApplicationConfig testConfig() {
   config.calibration.camera_matrix = (cv::Mat_<double>(3, 3) << 478.0, 0.0,
                                       320.0, 0.0, 478.0, 200.0, 0.0, 0.0, 1.0);
   config.calibration.distortion = cv::Mat::zeros(5, 1, CV_64F);
-  config.tracking.maximum_pose_points = 16;
+  config.tracking.shared_attitude_max_points = 16;
+  config.tracking.pnp_max_points = 16;
   config.tracking.lattice_tolerance_cells = 0.45;
   return config;
 }
@@ -217,7 +218,7 @@ void testPnpSolverChoices() {
 
 void testPnpCorrespondenceLimit() {
   flsloc::ApplicationConfig config = testConfig();
-  config.tracking.maximum_pose_points = 4;
+  config.tracking.pnp_max_points = 4;
   std::vector<flsloc::MatchedPoint> matches(6);
   const std::array<cv::Point2f, 6> image{
       cv::Point2f(320.0F, 200.0F), cv::Point2f(300.0F, 200.0F),
@@ -258,18 +259,18 @@ void testPnpCorrespondenceLimit() {
   config.tracking.pnp_solver = flsloc::PnpSolver::Epnp;
   flsloc::PoseSolver epnp(config);
   const auto epnp_selected = epnp.selectMatchesForPnp(matches);
-  require(epnp_selected.size() == config.tracking.maximum_pose_points,
-          "maximum_pose_points was not enforced for an unlimited PnP solver");
+  require(epnp_selected.size() == config.tracking.pnp_max_points,
+          "pnp_max_points was not enforced for an unlimited PnP solver");
   for (const flsloc::MatchedPoint &match : epnp_selected) {
     require(match.id >= 0 && match.id < 4,
-            "maximum_pose_points did not keep the center-nearest markers");
+            "pnp_max_points did not keep the center-nearest markers");
   }
 }
 
 void testPosePointSelectionHysteresis() {
   flsloc::ApplicationConfig config = testConfig();
   config.tracking.pnp_solver = flsloc::PnpSolver::Epnp;
-  config.tracking.maximum_pose_points = 4;
+  config.tracking.pnp_max_points = 4;
   config.tracking.pose_point_hysteresis_px = 10.0;
   flsloc::PoseSolver solver(config);
 
@@ -576,51 +577,87 @@ void testMaximumPosePointsBound() {
   std::ifstream input(FLS_TEST_CONFIG_PATH);
   require(input.good(), "test configuration could not be opened");
   nlohmann::json config = nlohmann::json::parse(input);
-  config["detector"]["maximum_candidates"] = 64;
-  config["tracking"]["maximum_pose_points"] = 64;
-
   const std::filesystem::path path =
       std::filesystem::temp_directory_path() /
       ("fls_localizer_config_" +
        std::to_string(static_cast<long long>(getpid())) + ".json");
-  {
-    std::ofstream output(path);
-    output << config;
-  }
-  const flsloc::ApplicationConfig loaded = flsloc::loadApplicationConfig(path);
-  require(loaded.tracking.maximum_pose_points ==
-              loaded.detector.maximum_candidates,
-          "maximum_pose_points could not equal maximum_candidates");
+  const auto load = [&]() {
+    std::ofstream(path) << config;
+    return flsloc::loadApplicationConfig(path);
+  };
+  const auto rejected = [&]() {
+    try {
+      static_cast<void>(load());
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+    return false;
+  };
+  config["detector"]["maximum_candidates"] = 64;
+  config["tracking"].erase("shared_attitude_max_points");
+  config["tracking"].erase("pnp_max_points");
+  auto loaded = load();
+  require(loaded.tracking.shared_attitude_max_points == 4 &&
+              loaded.tracking.pnp_max_points == flsloc::kAllPosePoints,
+          "default point limits must be 4 for SA and all for PnP");
+  config["tracking"]["shared_attitude_max_points"] = 64;
+  config["tracking"]["pnp_max_points"] = 12;
+  loaded = load();
+  require(loaded.tracking.shared_attitude_max_points == 64 &&
+              loaded.tracking.pnp_max_points == 12,
+          "integer point limits were not loaded per technique");
   require(std::abs(loaded.tracking.pose_point_hysteresis_px - 10.0) < 1e-12,
           "pose-point selection hysteresis was not loaded");
-
-  config["tracking"]["maximum_pose_points"] = 65;
-  {
-    std::ofstream output(path);
-    output << config;
-  }
-  bool rejected = false;
-  try {
-    static_cast<void>(flsloc::loadApplicationConfig(path));
-  } catch (const std::runtime_error &) {
-    rejected = true;
-  }
-  require(rejected, "maximum_pose_points exceeded maximum_candidates");
-
-  config["tracking"]["maximum_pose_points"] = 64;
+  config["tracking"]["pnp_max_points"] = "all";
+  require(load().tracking.pnp_max_points == flsloc::kAllPosePoints,
+          "\"all\" was not accepted for pnp_max_points");
+  config["tracking"]["shared_attitude_max_points"] = 65;
+  require(rejected(), "shared_attitude_max_points exceeded maximum_candidates");
+  config["tracking"]["shared_attitude_max_points"] = 3;
+  require(rejected(), "fewer than four SA points was accepted");
+  config["tracking"]["shared_attitude_max_points"] = 4;
+  config["tracking"]["pnp_max_points"] = "many";
+  require(rejected(), "unknown pnp_max_points keyword was accepted");
+  config["tracking"]["pnp_max_points"] = 4.5;
+  require(rejected(), "fractional pnp_max_points was accepted");
+  config["tracking"]["pnp_max_points"] = "all";
+  config["tracking"]["maximum_pose_points"] = 16;
+  require(rejected(), "the replaced maximum_pose_points key must be reported");
+  config["tracking"].erase("maximum_pose_points");
   config["tracking"]["pose_point_hysteresis_px"] = -1.0;
-  {
-    std::ofstream output(path);
-    output << config;
-  }
-  rejected = false;
-  try {
-    static_cast<void>(flsloc::loadApplicationConfig(path));
-  } catch (const std::runtime_error &) {
-    rejected = true;
-  }
+  require(rejected(), "negative pose-point hysteresis was accepted");
   std::filesystem::remove(path);
-  require(rejected, "negative pose-point hysteresis was accepted");
+}
+
+void testTechniqueSpecificSelection() {
+  flsloc::ApplicationConfig config = testConfig();
+  config.tracking.pnp_solver = flsloc::PnpSolver::Ippe;
+  config.tracking.shared_attitude_max_points = 4;
+  config.tracking.pnp_max_points = flsloc::kAllPosePoints;
+  config.tracking.pose_point_hysteresis_px = 10.0;
+  flsloc::PoseSolver solver(config);
+  std::vector<flsloc::MatchedPoint> matches(10);
+  for (std::size_t index = 0; index < matches.size(); ++index) {
+    matches[index].id = static_cast<int>(index);
+    matches[index].image = cv::Point2f(319.5F + 5.0F * static_cast<float>(index), 199.5F);
+  }
+  const auto sa = solver.selectMatchesForSharedAttitude(matches);
+  const auto pnp = solver.selectMatchesForPnp(matches);
+  require(sa.size() == 4 && pnp.size() == matches.size(),
+          "SA must use four points and PnP every associated marker by default");
+  for (const auto &match : sa) {
+    require(match.id < 4, "SA did not keep the center-nearest markers");
+  }
+  // Hysteresis memories are independent per technique.
+  solver.rememberSelection({matches[0], matches[1], matches[2], matches[4]},
+                           flsloc::PoseTechnique::SharedAttitude);
+  const auto sticky = solver.selectMatchesForSharedAttitude(matches);
+  require(std::any_of(sticky.begin(), sticky.end(), [](const auto &m) { return m.id == 4; }),
+          "SA hysteresis did not keep its previous marker");
+  config.tracking.pnp_max_points = 6;
+  flsloc::PoseSolver limited(config);
+  require(limited.selectMatchesForPnp(matches).size() == 6,
+          "integer pnp_max_points was not enforced");
 }
 
 void testAttitudePredictionConfig() {
@@ -784,6 +821,146 @@ void testDroneCalibration() {
   require(rejected(), "malformed combined profile must fail startup");
   std::filesystem::remove(profile_path);
   require_fallback();
+  std::filesystem::remove_all(directory);
+}
+
+cv::Matx33d testRotation(double rx, double ry, double rz) {
+  cv::Matx33d rotation;
+  cv::Rodrigues(cv::Vec3d(rx, ry, rz), rotation);
+  return rotation;
+}
+
+void testPoseCorrectionMath() {
+  flsloc::ApplicationConfig config = testConfig();
+  const cv::Matx33d design = config.camera_to_drone_rotation;
+  const cv::Vec3d design_position(0.02, 0.0, -0.01);
+  config.camera_position_drone_flu = design_position;
+  // True mount differs from the designed one; A maps grid into world.
+  const cv::Matx33d true_mount = design * testRotation(0.02, -0.015, 0.01);
+  const cv::Vec3d true_position(0.035, 0.004, -0.018);
+  const cv::Matx33d a = testRotation(0.003, -0.002, 0.03);
+  const cv::Vec3d a_t(0.012, -0.008, 0.004);
+  auto &c = config.pose_correction;
+  c.applied = true;
+  c.world_rotation = a;
+  c.world_translation = a_t;
+  c.pnp_body_rotation = design * true_mount.t();
+  c.pnp_body_translation = design_position - design * true_mount.t() * true_position;
+  c.sa_attitude_rotation = true_mount * design.t();
+  c.sa_lever_correction = c.sa_attitude_rotation.t() * true_position - design_position;
+  flsloc::PoseSolver solver(config);
+
+  const cv::Matx33d drone_to_world = testRotation(0.08, -0.05, 0.6);
+  const cv::Vec3d drone_world(0.3, -0.2, 1.1);
+  const cv::Matx33d camera_to_grid = a.t() * drone_to_world * true_mount;
+  const cv::Vec3d camera_grid = a.t() * (drone_world + drone_to_world * true_position - a_t);
+  const cv::Matx33d grid_to_camera = camera_to_grid.t();
+  const cv::Vec3d translation = -(grid_to_camera * camera_grid);
+  cv::Vec3d rvec;
+  cv::Rodrigues(grid_to_camera, rvec);
+  std::vector<cv::Point3f> world;
+  for (int x = -2; x <= 2; ++x) {
+    for (int y = -2; y <= 1; ++y) {
+      world.emplace_back(0.3F + 0.15F * x, -0.2F + 0.15F * y, 0.0F);
+    }
+  }
+  std::vector<cv::Point2f> image;
+  cv::projectPoints(world, rvec, translation, config.calibration.camera_matrix,
+                    config.calibration.distortion, image);
+  std::vector<flsloc::MatchedPoint> matches;
+  for (std::size_t index = 0; index < world.size(); ++index) {
+    flsloc::MatchedPoint match;
+    match.world = world[index];
+    match.image = image[index];
+    matches.push_back(match);
+  }
+  const cv::Vec4d quaternion = flsloc::quaternionFromRotation(drone_to_world);
+  const flsloc::PoseSolution pnp = solver.solveWithPnp(matches);
+  require(pnp.valid && pnp.correction_applied, "corrected PnP failed");
+  require(cv::norm(pnp.drone_position_world - drone_world) < 1e-4,
+          "PnP correction did not recover the published world position");
+  const auto pnp_rotation = flsloc::rotationFromQuaternion(pnp.drone_quaternion_xyzw);
+  require(cv::norm(cv::Mat(*pnp_rotation - drone_to_world)) < 1e-4,
+          "PnP correction did not recover the drone attitude");
+  require(cv::norm(pnp.camera_position_world - camera_grid) < 1e-4,
+          "camera position must stay in the tracking grid frame");
+  const flsloc::PoseSolution shared = solver.solveWithAttitude(matches, quaternion);
+  require(shared.valid && shared.correction_applied, "corrected SA failed");
+  require(shared.reprojection_rms < 1e-3, "SA attitude correction left a rotation error");
+  require(cv::norm(shared.drone_position_world - drone_world) < 1e-6,
+          "SA correction did not recover the published world position");
+  require(cv::norm(shared.drone_quaternion_xyzw - quaternion) < 1e-12 ||
+              cv::norm(shared.drone_quaternion_xyzw + quaternion) < 1e-12,
+          "SA must publish the controller attitude unchanged");
+  require(cv::norm(solver.worldToCameraFromDrone(quaternion) - grid_to_camera) < 1e-9,
+          "association must use the corrected SA camera rotation");
+
+  // Without a correction the published and grid values coincide.
+  flsloc::ApplicationConfig plain = config;
+  plain.pose_correction = {};
+  flsloc::PoseSolver uncorrected(plain);
+  const flsloc::PoseSolution raw = uncorrected.solveWithPnp(matches);
+  require(!raw.correction_applied &&
+              cv::norm(raw.drone_position_world - raw.grid_drone_position) == 0.0,
+          "uncorrected output changed");
+}
+
+void testPoseCorrectionProfile() {
+  const auto directory = std::filesystem::temp_directory_path() /
+      ("fls_pose_correction_" + std::to_string(static_cast<long long>(getpid())));
+  std::filesystem::create_directories(directory);
+  std::ifstream input(FLS_TEST_CONFIG_PATH);
+  nlohmann::json root = nlohmann::json::parse(input);
+  root.erase("drone_calibration");
+  const auto config_path = directory / "config.json";
+  const auto profile_path = directory / "pose_correction.json";
+  root["pose_correction"] = {{"file", "pose_correction.json"}};
+  const auto write = [](const auto &path, const nlohmann::json &value) {
+    std::ofstream output(path);
+    output << value;
+  };
+  const auto rejected = [&]() {
+    try { static_cast<void>(flsloc::loadApplicationConfig(config_path)); }
+    catch (const std::exception &) { return true; }
+    return false;
+  };
+  write(config_path, root);
+  require(!flsloc::loadApplicationConfig(config_path).pose_correction.applied,
+          "missing pose correction file must leave outputs uncorrected");
+  const nlohmann::json eye = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  const nlohmann::json yaw = {{0.0, -1.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}};
+  nlohmann::json profile = {
+      {"schema_version", 1},
+      {"image_size", {root["camera"]["width"], root["camera"]["height"]}},
+      {"reference", {{"calibration", root.at("calibration")}, {"camera_mount", root.at("camera_mount")}}},
+      {"world_from_grid", {{"rotation", yaw}, {"translation_m", {0.01, 0.02, 0.03}}}},
+      {"pnp", {{"body_rotation", eye}, {"body_translation_m", {0.004, 0.0, 0.0}}}},
+      {"shared_attitude", {{"attitude_body_rotation", eye}, {"lever_arm_correction_m", {0.0, 0.005, 0.0}}}}};
+  write(profile_path, profile);
+  const auto loaded = flsloc::loadApplicationConfig(config_path);
+  require(loaded.pose_correction.applied && loaded.pose_correction.file == profile_path &&
+              loaded.pose_correction.world_rotation(1, 0) == 1.0 &&
+              loaded.pose_correction.pnp_body_translation[0] == 0.004 &&
+              loaded.pose_correction.sa_lever_correction[1] == 0.005,
+          "pose correction profile did not load");
+  auto invalid = profile;
+  invalid["reference"]["camera_mount"]["position_drone_flu_m"] = {0.05, 0.0, 0.0};
+  write(profile_path, invalid);
+  require(rejected(), "correction fitted with another mount must stop startup");
+  invalid = profile;
+  invalid["reference"]["calibration"]["camera_matrix"][0][0] = 500.0;
+  write(profile_path, invalid);
+  require(rejected(), "correction fitted with other intrinsics must stop startup");
+  invalid = profile;
+  invalid["pnp"]["body_rotation"] = {{1, 0, 0}, {0, 1, 0}, {0, 0, -1}};
+  write(profile_path, invalid);
+  require(rejected(), "reflection in a correction was accepted");
+  invalid = profile;
+  invalid["schema_version"] = 2;
+  write(profile_path, invalid);
+  require(rejected(), "unknown correction schema was accepted");
+  { std::ofstream output(profile_path); output << "{broken"; }
+  require(rejected(), "malformed correction must stop startup");
   std::filesystem::remove_all(directory);
 }
 
@@ -1129,9 +1306,11 @@ void testClosestSharedAttitude() {
   frame.poses.pnp.accepted = true;
   frame.poses.pnp.drone_rpy[2] = 0.1;
   frame.poses.pnp.reprojection_rms = 0.3;
-  frame.matched.resize(2);
-  frame.matched[0].image = {10.0F, 20.0F};
-  frame.matched[1].image = {110.0F, 100.0F};
+  frame.pnp_matched.resize(2);
+  frame.pnp_matched[0].image = {10.0F, 20.0F};
+  frame.pnp_matched[1].image = {110.0F, 100.0F};
+  // SA's smaller subset must not change the PnP yaw-correction inputs.
+  frame.shared_attitude_matched = {frame.pnp_matched[0]};
   memory.publish(frame);
   const flsloc::shared::LocalizerBlock published = layout.localizer;
   require(published.yaw_error_valid == 1,
@@ -1142,6 +1321,8 @@ void testClosestSharedAttitude() {
           "published PnP reprojection RMS is wrong");
   require(std::abs(published.pnp_image_span_px - 80.0F) < 1e-6F,
           "published PnP image span is wrong");
+  require(published.feature_count == 2,
+          "feature_count must describe the PnP correspondence set");
   require(published.checksum ==
               sharedChecksum(
                   published,
@@ -1177,8 +1358,11 @@ int main() try {
   testOrientationErrorModel();
   testOutputTag();
   testMaximumPosePointsBound();
+  testTechniqueSpecificSelection();
   testAttitudePredictionConfig();
   testDroneCalibration();
+  testPoseCorrectionMath();
+  testPoseCorrectionProfile();
   testLogIncludesGitVersion(map);
   testCameraSequenceProgress();
   testSharedMemoryPoseSelection();

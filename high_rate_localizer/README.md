@@ -103,11 +103,23 @@ the intrinsics are physically accurate. Calibrate each camera/lens and sensor
 mode independently before interpreting a fitted camera mount as a physical
 measurement.
 
+An optional pose correction (`pose_correction.file`, by default
+`~/.config/fls-localizer/pose_correction.json`) keeps the configured mount and
+applies per-technique corrections fitted against Vicon by
+`pose_correction/run.sh`: PnP publishes `A · T_grid_drone · B`; shared attitude
+uses the corrected camera rotation `A_R^T R_fc C R_mount` inside its translation
+solve, adds `t_sa` to the lever arm, and publishes `A · p` with the controller
+attitude unchanged. Logged and shared-memory `drone_*` values are corrected;
+`camera_*` stay in the grid frame used for tracking, and
+`grid_drone_position_m` keeps the uncorrected drone position. A missing file
+leaves poses uncorrected. A profile fitted with a different lens or mount stops
+startup. See [../pose_correction/README.md](../pose_correction/README.md).
+
 Native recordings also preserve camera source counters, original buffer and
 sensor timestamps, actual exposure/gain metadata, host completion/read times,
 and deliberately skipped stale requests in `frames[].camera_timing`. Runtime
-pose timing is unchanged. See [Camera timing evidence](CAMERA_TIMING.md) for
-clock definitions, missing fields, and drop/reset diagnostics.
+pose timing is unchanged. The field list is defined by `cameraTimingJson` in
+`src/debug_output.cpp`; unavailable metadata is logged as `null`.
 
 The MP4 fixture runner accepts a grid override and output directory:
 
@@ -190,7 +202,8 @@ drone-to-world quaternion for rotation and solves translation from the same
 correspondences. Both use the configured camera mount to derive the drone pose.
 
 Select the PnP initializer independently of the two pose techniques under
-`tracking`:
+`tracking`. The code default is `sqpnp`; the checked-in `config/localizer.json`
+selects `ippe`:
 
 ```json
 "pnp_solver": "sqpnp"
@@ -207,12 +220,29 @@ The supported values are:
 | `ap3p` | Exactly 4; when more are available, the four closest to the full-frame center are used. |
 
 Every initializer result goes through the same positive-depth and
-above-marker-plane checks and Levenberg–Marquardt refinement. The selected
-correspondence set is shared by the PnP and shared-attitude tracks, so their
-logging and downstream comparison remain aligned.
+above-marker-plane checks and Levenberg–Marquardt refinement.
 
-When `maximum_pose_points` limits the available correspondences, selection uses
-spatial hysteresis configured under `tracking`:
+Each technique selects its own center-nearest subset of the associated
+markers, set under `tracking`:
+
+```json
+"shared_attitude_max_points": 4,
+"pnp_max_points": "all"
+```
+
+Either value is `"all"` (every associated marker) or an integer from 4 up to
+`detector.maximum_candidates`. The defaults are 4 for shared attitude and
+`"all"` for PnP. AP3P still caps PnP at 4. The former shared
+`maximum_pose_points` key is rejected with a message naming the replacements.
+Logs list every associated marker in `matched_markers` with
+`used_by_shared_attitude` / `used_by_pnp` flags. Each pose entry's
+`markers_used` / `used_marker_ids` describes its own subset, and
+`shared_attitude_marker_count` / `pnp_marker_count` give the subset sizes.
+The shared-memory `feature_count` and `pnp_image_span_px` describe the PnP
+subset, because they gate the controller's PnP yaw correction.
+
+When a limit leaves fewer points than are associated, selection uses spatial
+hysteresis configured under `tracking`, kept separately for each technique:
 
 ```json
 "pose_point_hysteresis_px": 10.0
@@ -314,13 +344,14 @@ hold until `hypergrid_tracking`, and then continue takeoff.
   configured age gate is applied to the closest real source sample afterward.
 - Connected-component storage is reused between frames.
 - Detection is hard-capped at 64 blobs.
-- PnP input is spatially selected and hard-capped at 16 points. Solvers with a
-  lower hard limit apply their solver-specific selection afterward.
+- PnP and shared-attitude inputs are spatially selected per technique
+  (`pnp_max_points`, `shared_attitude_max_points`); association is capped at
+  64 blobs. Solvers with a lower hard limit apply their selection afterward.
 - Full-frame undistortion is avoided.
 - Each configured PnP candidate is refined with Levenberg-Marquardt before
   selection and reprojection gating to produce the PnP-only pose. A second
-  translation is solved against the shared EKF attitude using the same marker
-  correspondences.
+  translation is solved against the shared EKF attitude using its own
+  center-nearest subset (4 markers by default).
 - Absolute HyperGrid indices use the most recent anchored pose plus a bounded
   constant-velocity prediction. A cold start on an unlabelled lattice is never
   treated as an absolute position.

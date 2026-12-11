@@ -91,6 +91,12 @@ struct PoseSolution {
   cv::Vec4d drone_quaternion_xyzw{0.0, 0.0, 0.0, 1.0};
   double camera_to_plane_distance = 0.0;
   double reprojection_rms = std::numeric_limits<double>::infinity();
+  // camera_* stay in the marker-grid frame used for tracking. drone_* are the
+  // published/logged values after any pose correction; grid_drone_* keep the
+  // grid-frame drone pose before the published-world/body correction.
+  bool correction_applied = false;
+  cv::Vec3d grid_drone_position{};
+  cv::Vec4d grid_drone_quaternion_xyzw{0.0, 0.0, 0.0, 1.0};
 };
 
 struct PoseEstimates {
@@ -142,7 +148,10 @@ struct FrameResult {
   int tile_i = 0;
   int tile_j = 0;
   std::vector<Blob> blobs;
+  // Every associated marker; each technique uses its own center-nearest subset.
   std::vector<MatchedPoint> matched;
+  std::vector<MatchedPoint> shared_attitude_matched;
+  std::vector<MatchedPoint> pnp_matched;
   PoseEstimates poses;
   PoseTechnique tracking_pose_technique = PoseTechnique::Pnp;
   GroundTruthEvaluation ground_truth;
@@ -164,6 +173,10 @@ struct FrameResult {
   const PoseSolution &
   sharedMemoryPose(PoseTechnique configured_technique) const {
     return poses.forTechnique(sharedMemoryPoseTechnique(configured_technique));
+  }
+  const std::vector<MatchedPoint> &matchedFor(PoseTechnique technique) const {
+    return technique == PoseTechnique::SharedAttitude ? shared_attitude_matched
+                                                      : pnp_matched;
   }
 };
 

@@ -70,7 +70,7 @@ The localizer writes:
 - drone position in world FLU metres;
 - drone-to-world quaternion in `x,y,z,w` order;
 - initial yaw in radians;
-- selected tile, feature count, reprojection RMS, and processing time.
+- selected tile, PnP feature count (the PnP subset size), reprojection RMS, and processing time.
 - conservative HyperGrid acquisition height in metres.
 - a yaw-correction candidate containing synchronized `FC EKF yaw - PnP yaw`,
   independent-PnP reprojection RMS, minimum image span, and validity. The sign

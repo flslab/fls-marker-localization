@@ -32,12 +32,19 @@ private:
                                            const cv::Vec3d &camera_position,
                                            const cv::Matx33d &world_to_camera,
                                            double projection_gate_px) const;
+  // Both techniques solve the same frame from their own selected subsets.
+  struct TrackingSolution {
+    PoseEstimates poses;
+    std::vector<MatchedPoint> shared_attitude;
+    std::vector<MatchedPoint> pnp;
+  };
+
   bool acceptable(const PoseSolution &pose) const;
-  PoseEstimates solveTrackingPoses(std::vector<MatchedPoint> &matches,
-                                   const cv::Vec4d &drone_quaternion_xyzw);
+  TrackingSolution solveTrackingPoses(const std::vector<MatchedPoint> &candidates,
+                                      const cv::Vec4d &drone_quaternion_xyzw);
   cv::Vec3d predictedCameraPosition(double timestamp) const;
   void usePoses(FrameResult &result, PoseSource source,
-                std::vector<MatchedPoint> matches, PoseEstimates poses,
+                std::vector<MatchedPoint> candidates, TrackingSolution solution,
                 PoseTechnique tracking_technique);
   void setIdleStatus(FrameResult &result) const;
 

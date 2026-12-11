@@ -69,6 +69,28 @@ std::string webGridType(PoseSource source) {
   return source == PoseSource::MyGrid ? "short_range" : "main";
 }
 
+json pointLimitJson(std::size_t limit) {
+  return limit == kAllPosePoints ? json("all") : json(limit);
+}
+
+bool sameMarker(const MatchedPoint &left, const MatchedPoint &right) {
+  return left.blob_index == right.blob_index && left.id == right.id &&
+         left.world == right.world;
+}
+
+bool usedBy(const MatchedPoint &point, const std::vector<MatchedPoint> &subset) {
+  return std::any_of(subset.begin(), subset.end(),
+                     [&point](const MatchedPoint &used) { return sameMarker(point, used); });
+}
+
+json markerIds(const std::vector<MatchedPoint> &subset) {
+  json ids = json::array();
+  for (const MatchedPoint &point : subset) {
+    ids.push_back(point.id);
+  }
+  return ids;
+}
+
 json poseJson(const PoseSolution &pose, PoseTechnique technique,
               PoseSource source, std::size_t markers_used,
               const json &used_marker_ids) {
@@ -92,7 +114,12 @@ json poseJson(const PoseSolution &pose, PoseTechnique technique,
           {"solver", pose.solver},
           {"markers_used", markers_used},
           {"used_marker_ids", used_marker_ids},
-          {"reprojection_rms_px", rounded(pose.reprojection_rms)}};
+          {"reprojection_rms_px", rounded(pose.reprojection_rms)},
+          // drone_* above are published values; camera_* stay in the grid frame.
+          {"pose_correction_applied", pose.correction_applied},
+          {"grid_drone_position_m", vec3(pose.grid_drone_position)},
+          {"grid_drone_orientation_quaternion_xyzw",
+           vec4(pose.grid_drone_quaternion_xyzw)}};
 }
 
 } // namespace
@@ -165,7 +192,8 @@ cv::Mat DebugOutput::annotate(const cv::Mat &image,
   const std::string line =
       std::string(toString(result.state)) +
       "  pose=" + toString(output_technique) + "  " + toString(result.source) +
-      "  points=" + std::to_string(result.matched.size()) + "  " +
+      "  sa=" + std::to_string(result.shared_attitude_matched.size()) +
+      " pnp=" + std::to_string(result.pnp_matched.size()) + "  " +
       std::to_string(result.processing_ms).substr(0, 4) + " ms";
   cv::putText(annotated, line, {12, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.5,
               cv::Scalar(80, 255, 80), 1, cv::LINE_AA);
@@ -340,6 +368,12 @@ json DebugOutput::metadata() const {
           {"snapshot", config_.drone_calibration.applied
                            ? json::parse(config_.drone_calibration.snapshot_json)
                            : json(nullptr)}}},
+        {"pose_correction",
+         {{"applied", config_.pose_correction.applied},
+          {"file", config_.pose_correction.file.string()},
+          {"snapshot", config_.pose_correction.applied
+                           ? json::parse(config_.pose_correction.snapshot_json)
+                           : json(nullptr)}}},
         {"marker_grid",
          {{"map_file", map_.path().string()},
           {"rows", 0},
@@ -356,7 +390,9 @@ json DebugOutput::metadata() const {
           {"shared_memory_pose_technique",
            toString(config_.shared_memory_pose_technique)},
           {"pnp_solver", toString(config_.tracking.pnp_solver)},
-          {"maximum_pose_points", config_.tracking.maximum_pose_points},
+          {"shared_attitude_max_points",
+           pointLimitJson(config_.tracking.shared_attitude_max_points)},
+          {"pnp_max_points", pointLimitJson(config_.tracking.pnp_max_points)},
           {"pose_point_hysteresis_px",
            config_.tracking.pose_point_hysteresis_px},
           {"attitude_prediction_enabled",
@@ -382,7 +418,6 @@ json DebugOutput::frameJson(const FrameResult &result) const {
                      {"id", blob.decoded_id}});
   }
   json matched = json::array();
-  json used_ids = json::array();
   for (const MatchedPoint &point : result.matched) {
     json marker = {{"id", point.id},
                    {"image_x", rounded(point.image.x, 1000.0)},
@@ -399,8 +434,9 @@ json DebugOutput::frameJson(const FrameResult &result) const {
       marker["local_i"] = point.local_i;
       marker["local_j"] = point.local_j;
     }
+    marker["used_by_shared_attitude"] = usedBy(point, result.shared_attitude_matched);
+    marker["used_by_pnp"] = usedBy(point, result.pnp_matched);
     matched.push_back(std::move(marker));
-    used_ids.push_back(point.id);
   }
 
   const PoseSolution &tracking_pose = result.trackingPose();
@@ -428,6 +464,8 @@ json DebugOutput::frameJson(const FrameResult &result) const {
                    {{"shared_attitude", result.poses.shared_attitude.accepted},
                     {"pnp", result.poses.pnp.accepted}}},
                   {"accepted_marker_count", result.matched.size()},
+                  {"shared_attitude_marker_count", result.shared_attitude_matched.size()},
+                  {"pnp_marker_count", result.pnp_matched.size()},
                   {"required_marker_count", 4},
                   {"candidate_count", result.blobs.size()},
                   {"matched_markers", matched},
@@ -464,8 +502,9 @@ json DebugOutput::frameJson(const FrameResult &result) const {
                                         PoseTechnique::Pnp}) {
     const PoseSolution &pose = result.poses.forTechnique(technique);
     if (pose.valid) {
+      const auto &used = result.matchedFor(technique);
       frame["poses"].push_back(poseJson(pose, technique, result.source,
-                                        result.matched.size(), used_ids));
+                                        used.size(), markerIds(used)));
     }
   }
   if (result.ground_truth.available) {

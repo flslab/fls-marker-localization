@@ -181,33 +181,41 @@ bool LocalizationPipeline::acceptable(const PoseSolution &pose) const {
                            config_.tracking.maximum_reprojection_error_px;
 }
 
-PoseEstimates LocalizationPipeline::solveTrackingPoses(
-    std::vector<MatchedPoint> &matches,
+LocalizationPipeline::TrackingSolution LocalizationPipeline::solveTrackingPoses(
+    const std::vector<MatchedPoint> &candidates,
     const cv::Vec4d &drone_quaternion_xyzw) {
-  const std::vector<MatchedPoint> candidates = std::move(matches);
-  const auto solve = [&](const std::vector<MatchedPoint> &selected) {
-    PoseEstimates estimates;
-    estimates.shared_attitude =
-        pose_solver_.solveWithAttitude(selected, drone_quaternion_xyzw);
-    estimates.shared_attitude.accepted = acceptable(estimates.shared_attitude);
-    estimates.pnp = pose_solver_.solveWithPnp(selected);
-    estimates.pnp.accepted = acceptable(estimates.pnp);
-    return estimates;
+  const auto solve = [&](PoseTechnique technique,
+                         const std::vector<MatchedPoint> &selected) {
+    PoseSolution pose =
+        technique == PoseTechnique::SharedAttitude
+            ? pose_solver_.solveWithAttitude(selected, drone_quaternion_xyzw)
+            : pose_solver_.solveWithPnp(selected);
+    pose.accepted = acceptable(pose);
+    return pose;
   };
-
-  matches = pose_solver_.selectMatchesForPnp(candidates);
-  PoseEstimates poses = solve(matches);
-  if (!poses.shared_attitude.accepted &&
-      config_.tracking.pose_point_hysteresis_px > 0.0) {
-    std::vector<MatchedPoint> nearest =
-        pose_solver_.selectMatchesForPnp(candidates, false);
-    PoseEstimates nearest_poses = solve(nearest);
-    if (nearest_poses.shared_attitude.accepted) {
-      matches = std::move(nearest);
-      poses = std::move(nearest_poses);
+  TrackingSolution solution;
+  for (const PoseTechnique technique :
+       {PoseTechnique::SharedAttitude, PoseTechnique::Pnp}) {
+    std::vector<MatchedPoint> selected =
+        pose_solver_.selectMatches(candidates, technique);
+    PoseSolution pose = solve(technique, selected);
+    // A failed hysteresis-retained set is retried once with the raw
+    // center-nearest selection, independently for each technique.
+    if (!pose.accepted && config_.tracking.pose_point_hysteresis_px > 0.0) {
+      std::vector<MatchedPoint> nearest =
+          pose_solver_.selectMatches(candidates, technique, false);
+      PoseSolution nearest_pose = solve(technique, nearest);
+      if (nearest_pose.accepted) {
+        selected = std::move(nearest);
+        pose = std::move(nearest_pose);
+      }
     }
+    solution.poses.forTechnique(technique) = std::move(pose);
+    (technique == PoseTechnique::SharedAttitude ? solution.shared_attitude
+                                                : solution.pnp) =
+        std::move(selected);
   }
-  return poses;
+  return solution;
 }
 
 cv::Vec3d
@@ -221,24 +229,30 @@ LocalizationPipeline::predictedCameraPosition(double timestamp) const {
 }
 
 void LocalizationPipeline::usePoses(FrameResult &result, PoseSource source,
-                                    std::vector<MatchedPoint> matches,
-                                    PoseEstimates poses,
+                                    std::vector<MatchedPoint> candidates,
+                                    TrackingSolution solution,
                                     PoseTechnique tracking_technique) {
   result.source = source;
-  result.poses = std::move(poses);
+  result.poses = std::move(solution.poses);
   result.tracking_pose_technique = tracking_technique;
-  result.matched = std::move(matches);
-  pose_solver_.rememberSelection(result.matched);
+  result.matched = std::move(candidates);
+  result.shared_attitude_matched = std::move(solution.shared_attitude);
+  result.pnp_matched = std::move(solution.pnp);
+  pose_solver_.rememberSelection(result.shared_attitude_matched,
+                                 PoseTechnique::SharedAttitude);
+  pose_solver_.rememberSelection(result.pnp_matched, PoseTechnique::Pnp);
   result.status = "success";
   result.message = source == PoseSource::HyperGrid
                        ? "pose solved from static HyperGrid lattice"
                        : "pose solved from MyGrid landing markers";
-  for (const MatchedPoint &match : result.matched) {
-    if (match.blob_index < result.blobs.size()) {
-      Blob &blob = result.blobs[match.blob_index];
-      blob.used_for_pose = true;
-      blob.classification = source;
-      blob.decoded_id = match.id;
+  for (const auto *used : {&result.shared_attitude_matched, &result.pnp_matched}) {
+    for (const MatchedPoint &match : *used) {
+      if (match.blob_index < result.blobs.size()) {
+        Blob &blob = result.blobs[match.blob_index];
+        blob.used_for_pose = true;
+        blob.classification = source;
+        blob.decoded_id = match.id;
+      }
     }
   }
   const PoseSolution &tracking_pose = result.trackingPose();
@@ -318,11 +332,12 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
     if (decoded) {
       const auto signature = map_.matchSignature(decoded->ids);
       if (signature) {
-        auto matches = pose_solver_.selectMatchesForPnp(
-            initialMatches(*decoded, *signature, result.blobs));
-        PoseEstimates poses;
+        auto candidates = initialMatches(*decoded, *signature, result.blobs);
+        TrackingSolution solution;
+        solution.pnp = pose_solver_.selectMatchesForPnp(candidates);
+        PoseEstimates &poses = solution.poses;
         poses.pnp = pose_solver_.solveInitial(
-            matches, config_.tracking.initial_distance_m);
+            solution.pnp, config_.tracking.initial_distance_m);
         poses.pnp.accepted = acceptable(poses.pnp);
         if (poses.pnp.accepted) {
           start_tile_ = signature->tile;
@@ -332,8 +347,8 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
           mygrid_request_ = MyGridRequest::Static;
           result.tile_i = start_tile_->i;
           result.tile_j = start_tile_->j;
-          usePoses(result, PoseSource::MyGrid, std::move(matches),
-                   std::move(poses), PoseTechnique::Pnp);
+          usePoses(result, PoseSource::MyGrid, std::move(candidates),
+                   std::move(solution), PoseTechnique::Pnp);
         } else {
           result.status = "pnp_failed";
           result.message =
@@ -399,15 +414,15 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
               *landing_tile, result.blobs, predicted_camera, world_to_camera,
               config_.tracking.projection_gate_px * 4.0);
           if (matches.size() >= 4) {
-            PoseEstimates poses =
+            TrackingSolution solution =
                 solveTrackingPoses(matches, controller.quaternion_xyzw);
-            if (poses.shared_attitude.accepted) {
+            if (solution.poses.shared_attitude.accepted) {
               shared_attitude_pose_ready_ = true;
               state_ = LocalizerState::LandingTracking;
               result.tile_i = landing_tile->i;
               result.tile_j = landing_tile->j;
               usePoses(result, PoseSource::MyGrid, std::move(matches),
-                       std::move(poses), PoseTechnique::SharedAttitude);
+                       std::move(solution), PoseTechnique::SharedAttitude);
               pose_used = true;
             }
           }
@@ -418,9 +433,9 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
         auto hyper_matches = hypergrid_matcher_.match(
             result.blobs, predicted_camera, world_to_camera);
         if (hyper_matches.size() >= 4) {
-          PoseEstimates poses =
+          TrackingSolution solution =
               solveTrackingPoses(hyper_matches, controller.quaternion_xyzw);
-          if (poses.shared_attitude.accepted) {
+          if (solution.poses.shared_attitude.accepted) {
             shared_attitude_pose_ready_ = true;
             if (state_ == LocalizerState::Lost &&
                 !controller.landing_requested) {
@@ -439,7 +454,7 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
               mygrid_request_ = MyGridRequest::Off;
             }
             usePoses(result, PoseSource::HyperGrid, std::move(hyper_matches),
-                     std::move(poses), PoseTechnique::SharedAttitude);
+                     std::move(solution), PoseTechnique::SharedAttitude);
             pose_used = true;
           }
         }
@@ -469,16 +484,16 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
                                       association_camera, world_to_camera, gate);
         const std::size_t minimum_matches = recovering_start_tile ? 4 : 2;
         if (matches.size() >= minimum_matches) {
-          PoseEstimates poses =
+          TrackingSolution solution =
               solveTrackingPoses(matches, controller.quaternion_xyzw);
-          if (poses.shared_attitude.accepted) {
+          if (solution.poses.shared_attitude.accepted) {
             shared_attitude_pose_ready_ = true;
             if (recovering_start_tile) {
               state_ = LocalizerState::TakeoffTracking;
               hypergrid_confirmations_ = 0;
             }
             usePoses(result, PoseSource::MyGrid, std::move(matches),
-                     std::move(poses), PoseTechnique::SharedAttitude);
+                     std::move(solution), PoseTechnique::SharedAttitude);
             pose_used = true;
           }
         }

@@ -133,24 +133,44 @@ PoseSolver::PoseSolver(const ApplicationConfig &config)
     : camera_matrix_(config.calibration.camera_matrix.clone()),
       distortion_(config.calibration.distortion.clone()),
       pnp_solver_(config.tracking.pnp_solver),
-      maximum_pose_points_(config.tracking.maximum_pose_points),
+      shared_attitude_max_points_(config.tracking.shared_attitude_max_points),
+      pnp_max_points_(config.tracking.pnp_max_points),
       pose_point_hysteresis_px_(config.tracking.pose_point_hysteresis_px),
       frame_center_((static_cast<float>(config.camera.width) - 1.0F) * 0.5F,
                     (static_cast<float>(config.camera.height) - 1.0F) * 0.5F),
       camera_to_drone_(config.camera_to_drone_rotation),
-      camera_position_drone_(config.camera_position_drone_flu) {}
+      camera_position_drone_(config.camera_position_drone_flu),
+      correction_(config.pose_correction) {}
+
+std::optional<cv::Matx33d> PoseSolver::sharedAttitudeDroneToGrid(
+    const cv::Vec4d &drone_quaternion_xyzw) const {
+  const auto drone_to_world = rotationFromQuaternion(drone_quaternion_xyzw);
+  if (!drone_to_world) {
+    return std::nullopt;
+  }
+  if (!correction_.applied) {
+    return *drone_to_world;
+  }
+  return correction_.world_rotation.t() * (*drone_to_world) *
+         correction_.sa_attitude_rotation;
+}
 
 cv::Matx33d PoseSolver::worldToCameraFromDrone(
     const cv::Vec4d &drone_quaternion_xyzw) const {
-  const auto drone_to_world = rotationFromQuaternion(drone_quaternion_xyzw);
-  return camera_to_drone_.t() * drone_to_world->t();
+  const auto drone_to_grid = sharedAttitudeDroneToGrid(drone_quaternion_xyzw);
+  return camera_to_drone_.t() * drone_to_grid->t();
 }
 
-std::vector<MatchedPoint> PoseSolver::selectMatchesForPnp(
-    const std::vector<MatchedPoint> &matches, bool apply_hysteresis) const {
+std::vector<MatchedPoint>
+PoseSolver::selectMatches(const std::vector<MatchedPoint> &matches,
+                          PoseTechnique technique,
+                          bool apply_hysteresis) const {
+  const bool pnp = technique == PoseTechnique::Pnp;
+  const auto &previous = previous_pose_points_[static_cast<std::size_t>(technique)];
   const PnpSolverDefinition definition = definitionFor(pnp_solver_);
-  std::size_t maximum_correspondences = maximum_pose_points_;
-  if (definition.maximum_correspondences != 0) {
+  std::size_t maximum_correspondences =
+      pnp ? pnp_max_points_ : shared_attitude_max_points_;
+  if (pnp && definition.maximum_correspondences != 0) {
     maximum_correspondences =
         std::min(maximum_correspondences, definition.maximum_correspondences);
   }
@@ -168,7 +188,7 @@ std::vector<MatchedPoint> PoseSolver::selectMatchesForPnp(
                        match.tile_i, match.tile_j, match.local_i,
                        match.local_j};
     };
-    const auto distanceFromCenter = [this, &matches, &markerKey,
+    const auto distanceFromCenter = [this, &matches, &markerKey, &previous,
                                      apply_hysteresis](std::size_t index) {
       const cv::Point2f delta = matches[index].image - frame_center_;
       float distance = cv::norm(delta);
@@ -176,7 +196,7 @@ std::vector<MatchedPoint> PoseSolver::selectMatchesForPnp(
       // still replaces a point immediately once the distance gap exceeds the
       // configured pixel margin.
       if (apply_hysteresis &&
-          previous_pose_points_.contains(markerKey(matches[index]))) {
+          previous.contains(markerKey(matches[index]))) {
         distance -= static_cast<float>(pose_point_hysteresis_px_);
       }
       return distance;
@@ -201,7 +221,7 @@ std::vector<MatchedPoint> PoseSolver::selectMatchesForPnp(
 
   // AP3P uses the first three points as its minimal control set. Keep the four
   // closest markers, but order a non-collinear triplet first when possible.
-  if (pnp_solver_ == PnpSolver::Ap3p) {
+  if (pnp && pnp_solver_ == PnpSolver::Ap3p) {
     for (std::size_t first = 0; first < selected.size(); ++first) {
       for (std::size_t second = first + 1; second < selected.size(); ++second) {
         for (std::size_t third = second + 1; third < selected.size(); ++third) {
@@ -230,16 +250,22 @@ std::vector<MatchedPoint> PoseSolver::selectMatchesForPnp(
   return selected;
 }
 
-void PoseSolver::rememberSelection(const std::vector<MatchedPoint> &matches) {
-  previous_pose_points_.clear();
+void PoseSolver::rememberSelection(const std::vector<MatchedPoint> &matches,
+                                   PoseTechnique technique) {
+  auto &previous = previous_pose_points_[static_cast<std::size_t>(technique)];
+  previous.clear();
   for (const MatchedPoint &match : matches) {
-    previous_pose_points_.emplace(
+    previous.emplace(
         match.id, match.grid_x, match.grid_y, match.tile_i, match.tile_j,
         match.local_i, match.local_j);
   }
 }
 
-void PoseSolver::resetSelection() { previous_pose_points_.clear(); }
+void PoseSolver::resetSelection() {
+  for (auto &previous : previous_pose_points_) {
+    previous.clear();
+  }
+}
 
 std::optional<PoseSolver::PnpCandidate>
 PoseSolver::selectPnpCandidate(const std::vector<cv::Point3f> &object_points,
@@ -378,6 +404,7 @@ PoseSolver::reprojectionRms(const std::vector<cv::Point3f> &object_points,
 PoseSolution PoseSolver::makeSolution(const cv::Matx33d &world_to_camera,
                                       const cv::Vec3d &translation,
                                       const cv::Matx33d &drone_to_world,
+                                      const cv::Vec3d &camera_position_drone,
                                       std::string solver,
                                       double reprojection_rms) const {
   PoseSolution result;
@@ -387,11 +414,13 @@ PoseSolution PoseSolver::makeSolution(const cv::Matx33d &world_to_camera,
   result.marker_rpy_camera = rpyFromRotation(world_to_camera);
   result.camera_position_world = -(world_to_camera.t() * translation);
   result.drone_position_world =
-      result.camera_position_world - drone_to_world * camera_position_drone_;
+      result.camera_position_world - drone_to_world * camera_position_drone;
   const cv::Matx33d camera_to_world = world_to_camera.t();
   result.camera_rpy = rpyFromRotation(camera_to_world);
   result.drone_rpy = rpyFromRotation(drone_to_world);
   result.drone_quaternion_xyzw = quaternionFromRotation(drone_to_world);
+  result.grid_drone_position = result.drone_position_world;
+  result.grid_drone_quaternion_xyzw = result.drone_quaternion_xyzw;
   result.camera_to_plane_distance = result.camera_position_world[2];
   result.reprojection_rms = reprojection_rms;
   result.valid = std::isfinite(reprojection_rms) &&
@@ -416,9 +445,24 @@ PoseSolution PoseSolver::solveWithPnp(const std::vector<MatchedPoint> &matches,
   if (candidate) {
     const cv::Matx33d camera_to_world = candidate->rotation.t();
     const cv::Matx33d drone_to_world = camera_to_world * camera_to_drone_.t();
-    return makeSolution(candidate->rotation, candidate->tvec, drone_to_world,
-                        std::string(toString(pnp_solver_)) + "_refined_lm",
-                        candidate->reprojection_rms);
+    PoseSolution result =
+        makeSolution(candidate->rotation, candidate->tvec, drone_to_world,
+                     camera_position_drone_,
+                     std::string(toString(pnp_solver_)) + "_refined_lm",
+                     candidate->reprojection_rms);
+    if (correction_.applied) {
+      // T_WO = A * T_GO * B: world registration and PnP body correction.
+      const cv::Matx33d &a = correction_.world_rotation;
+      const cv::Matx33d corrected = a * drone_to_world * correction_.pnp_body_rotation;
+      result.drone_position_world =
+          a * (result.grid_drone_position +
+               drone_to_world * correction_.pnp_body_translation) +
+          correction_.world_translation;
+      result.drone_rpy = rpyFromRotation(corrected);
+      result.drone_quaternion_xyzw = quaternionFromRotation(corrected);
+      result.correction_applied = true;
+    }
+    return result;
   }
   return {};
 }
@@ -430,8 +474,9 @@ PoseSolver::solveWithAttitude(const std::vector<MatchedPoint> &matches,
   if (!drone_to_world) {
     return {};
   }
+  const cv::Matx33d drone_to_grid = *sharedAttitudeDroneToGrid(drone_quaternion_xyzw);
   const cv::Matx33d expected_rotation =
-      camera_to_drone_.t() * drone_to_world->t();
+      camera_to_drone_.t() * drone_to_grid.t();
   std::vector<cv::Point3f> object_points;
   std::vector<cv::Point2f> image_points;
   correspondences(matches, object_points, image_points);
@@ -443,8 +488,22 @@ PoseSolver::solveWithAttitude(const std::vector<MatchedPoint> &matches,
   }
   const double error = reprojectionRms(object_points, image_points,
                                        expected_rotation, translation);
-  return makeSolution(expected_rotation, translation, *drone_to_world,
-                      "known_rotation", error);
+  if (!correction_.applied) {
+    return makeSolution(expected_rotation, translation, *drone_to_world,
+                        camera_position_drone_, "known_rotation", error);
+  }
+  PoseSolution result = makeSolution(
+      expected_rotation, translation, drone_to_grid,
+      camera_position_drone_ + correction_.sa_lever_correction,
+      "known_rotation", error);
+  // Published SA keeps the controller attitude; only the position moves into W.
+  result.drone_position_world =
+      correction_.world_rotation * result.grid_drone_position +
+      correction_.world_translation;
+  result.drone_rpy = rpyFromRotation(*drone_to_world);
+  result.drone_quaternion_xyzw = quaternionFromRotation(*drone_to_world);
+  result.correction_applied = true;
+  return result;
 }
 
 } // namespace flsloc

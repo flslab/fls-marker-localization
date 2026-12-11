@@ -50,6 +50,23 @@ PoseTechnique readPoseTechnique(const json &root) {
       "shared_memory_pose_technique must be shared_attitude or pnp");
 }
 
+// "all" or an integer; any other value is a configuration error.
+std::size_t readPointLimit(const json &tracking, const char *field,
+                           std::size_t fallback) {
+  if (!tracking.contains(field)) {
+    return fallback;
+  }
+  const json &value = tracking.at(field);
+  if (value.is_string() && value.get<std::string>() == "all") {
+    return kAllPosePoints;
+  }
+  if (!value.is_number_integer() || value.get<long long>() < 4) {
+    throw std::runtime_error(std::string("tracking.") + field +
+                             " must be \"all\" or an integer of at least 4");
+  }
+  return static_cast<std::size_t>(value.get<long long>());
+}
+
 PnpSolver readPnpSolver(const json &tracking) {
   const std::string value = tracking.value("pnp_solver", "sqpnp");
   if (value == "ippe") {
@@ -159,6 +176,103 @@ void applyDroneCalibration(const json &root, const std::filesystem::path &config
   }
 }
 
+cv::Matx33d readRotation(const json &value, const char *field) {
+  const cv::Mat rotation = readMatrix(value, 3, 3, field);
+  if (!cv::checkRange(rotation) ||
+      cv::norm(rotation.t() * rotation - cv::Mat::eye(3, 3, CV_64F)) > 1e-6 ||
+      std::abs(cv::determinant(rotation) - 1.0) > 1e-6) {
+    throw std::runtime_error(std::string(field) + " must be a proper rotation matrix");
+  }
+  cv::Matx33d output;
+  rotation.copyTo(output);
+  return output;
+}
+
+cv::Vec3d readFiniteVec3(const json &value, const char *field) {
+  const cv::Vec3d output = readVec3(value, field);
+  if (!std::isfinite(output[0]) || !std::isfinite(output[1]) || !std::isfinite(output[2])) {
+    throw std::runtime_error(std::string(field) + " must be finite");
+  }
+  return output;
+}
+
+std::filesystem::path resolveProfilePath(std::filesystem::path file,
+                                         const std::filesystem::path &config_path,
+                                         const char *field) {
+  const std::string text = file.string();
+  if (text.starts_with("~/")) {
+    const char *home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') {
+      throw std::runtime_error(std::string("HOME is required to resolve ") + field);
+    }
+    file = std::filesystem::path(home) / text.substr(2);
+  } else if (file.is_relative()) {
+    file = config_path.parent_path() / file;
+  }
+  return std::filesystem::absolute(file).lexically_normal();
+}
+
+// The corrections are only valid for the exact lens and mount they were fitted
+// with; a mismatch is a configuration error rather than a silent skip.
+void requireSameReference(const json &reference, const ApplicationConfig &config) {
+  ApplicationConfig expected = config;
+  readCalibration(reference.at("calibration"), expected);
+  readCameraMount(reference.at("camera_mount"), expected);
+  const double tolerance = 1e-9;
+  if (cv::norm(expected.calibration.camera_matrix, config.calibration.camera_matrix, cv::NORM_INF) > tolerance ||
+      expected.calibration.distortion.total() != config.calibration.distortion.total() ||
+      cv::norm(expected.calibration.distortion, config.calibration.distortion, cv::NORM_INF) > tolerance) {
+    throw std::runtime_error("fitted with different intrinsics than the effective calibration; refit it");
+  }
+  if (cv::norm(cv::Mat(expected.camera_to_drone_rotation), cv::Mat(config.camera_to_drone_rotation), cv::NORM_INF) > tolerance ||
+      cv::norm(expected.camera_position_drone_flu - config.camera_position_drone_flu) > tolerance) {
+    throw std::runtime_error("fitted with a different camera_mount than the effective mount; refit it");
+  }
+}
+
+void applyPoseCorrection(const json &root, const std::filesystem::path &config_path,
+                         ApplicationConfig &config) {
+  if (!root.contains("pose_correction") || root.at("pose_correction").is_null()) {
+    return;
+  }
+  auto &correction = config.pose_correction;
+  correction.file = root.at("pose_correction").value("file", std::string{});
+  if (correction.file.empty()) {
+    return;
+  }
+  correction.file = resolveProfilePath(correction.file, config_path, "pose_correction.file");
+  if (!std::filesystem::exists(correction.file)) return;
+  try {
+    std::ifstream input(correction.file);
+    if (!input) throw std::runtime_error("unable to open file");
+    const json content = json::parse(input);
+    if (content.value("schema_version", 0) != 1) {
+      throw std::runtime_error("unsupported schema_version");
+    }
+    const auto &size = content.at("image_size");
+    if (!size.is_array() || size.size() != 2 || size[0].get<int>() != config.camera.width ||
+        size[1].get<int>() != config.camera.height) {
+      throw std::runtime_error("image_size differs from configured camera mode");
+    }
+    requireSameReference(content.at("reference"), config);
+    PoseCorrection candidate = correction;
+    const auto &world = content.at("world_from_grid");
+    candidate.world_rotation = readRotation(world.at("rotation"), "world_from_grid.rotation");
+    candidate.world_translation = readFiniteVec3(world.at("translation_m"), "world_from_grid.translation_m");
+    const auto &pnp = content.at("pnp");
+    candidate.pnp_body_rotation = readRotation(pnp.at("body_rotation"), "pnp.body_rotation");
+    candidate.pnp_body_translation = readFiniteVec3(pnp.at("body_translation_m"), "pnp.body_translation_m");
+    const auto &shared = content.at("shared_attitude");
+    candidate.sa_attitude_rotation = readRotation(shared.at("attitude_body_rotation"), "shared_attitude.attitude_body_rotation");
+    candidate.sa_lever_correction = readFiniteVec3(shared.at("lever_arm_correction_m"), "shared_attitude.lever_arm_correction_m");
+    candidate.snapshot_json = content.dump();
+    candidate.applied = true;
+    correction = candidate;
+  } catch (const std::exception &error) {
+    throw std::runtime_error("pose correction " + correction.file.string() + ": " + error.what());
+  }
+}
+
 } // namespace
 
 const char *toString(PnpSolver solver) {
@@ -247,8 +361,17 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
   if (root.contains("tracking")) {
     const auto &tracking = root["tracking"];
     config.tracking.pnp_solver = readPnpSolver(tracking);
-    config.tracking.maximum_pose_points = tracking.value(
-        "maximum_pose_points", config.tracking.maximum_pose_points);
+    if (tracking.contains("maximum_pose_points")) {
+      throw std::runtime_error(
+          "tracking.maximum_pose_points was replaced by "
+          "tracking.shared_attitude_max_points (default 4) and "
+          "tracking.pnp_max_points (default \"all\")");
+    }
+    config.tracking.shared_attitude_max_points = readPointLimit(
+        tracking, "shared_attitude_max_points",
+        config.tracking.shared_attitude_max_points);
+    config.tracking.pnp_max_points = readPointLimit(
+        tracking, "pnp_max_points", config.tracking.pnp_max_points);
     config.tracking.pose_point_hysteresis_px = tracking.value(
         "pose_point_hysteresis_px", config.tracking.pose_point_hysteresis_px);
     config.tracking.initial_distance_m = tracking.value(
@@ -289,6 +412,7 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
 
   readCameraMount(root.at("camera_mount"), config);
   applyDroneCalibration(root, path, config);
+  applyPoseCorrection(root, path, config);
 
   config.grid_file = root.at("grid_file").get<std::string>();
   if (config.grid_file.is_relative()) {
@@ -309,9 +433,13 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
       config.detector.maximum_area < config.detector.minimum_area ||
       config.detector.maximum_candidates < 4 ||
       config.detector.maximum_candidates > 64 ||
-      config.tracking.maximum_pose_points < 4 ||
-      config.tracking.maximum_pose_points >
-          config.detector.maximum_candidates ||
+      config.tracking.shared_attitude_max_points < 4 ||
+      (config.tracking.shared_attitude_max_points != kAllPosePoints &&
+       config.tracking.shared_attitude_max_points >
+           config.detector.maximum_candidates) ||
+      config.tracking.pnp_max_points < 4 ||
+      (config.tracking.pnp_max_points != kAllPosePoints &&
+       config.tracking.pnp_max_points > config.detector.maximum_candidates) ||
       !std::isfinite(config.tracking.pose_point_hysteresis_px) ||
       config.tracking.pose_point_hysteresis_px < 0.0 ||
       !std::isfinite(config.tracking.maximum_attitude_prediction_s) ||
