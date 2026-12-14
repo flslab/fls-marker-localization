@@ -53,9 +53,9 @@ int main(int argc, char **argv) try {
   std::cout << "drone_calibration_applied="
             << (config.drone_calibration.applied ? "true" : "false")
             << " file=" << config.drone_calibration.file << '\n'
-            << "pose_correction_applied="
-            << (config.pose_correction.applied ? "true" : "false")
-            << " file=" << config.pose_correction.file << '\n'
+            << "position_correction_applied="
+            << (config.position_correction.applied ? "true" : "false")
+            << " file=" << config.position_correction.file << '\n'
             << "camera_position_drone_flu_m="
             << config.camera_position_drone_flu << '\n'
             << "camera_to_drone_rotation="

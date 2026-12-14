@@ -116,7 +116,7 @@ json poseJson(const PoseSolution &pose, PoseTechnique technique,
           {"used_marker_ids", used_marker_ids},
           {"reprojection_rms_px", rounded(pose.reprojection_rms)},
           // drone_* above are published values; camera_* stay in the grid frame.
-          {"pose_correction_applied", pose.correction_applied},
+          {"position_correction_applied", pose.position_correction_applied},
           {"grid_drone_position_m", vec3(pose.grid_drone_position)},
           {"grid_drone_orientation_quaternion_xyzw",
            vec4(pose.grid_drone_quaternion_xyzw)}};
@@ -368,11 +368,11 @@ json DebugOutput::metadata() const {
           {"snapshot", config_.drone_calibration.applied
                            ? json::parse(config_.drone_calibration.snapshot_json)
                            : json(nullptr)}}},
-        {"pose_correction",
-         {{"applied", config_.pose_correction.applied},
-          {"file", config_.pose_correction.file.string()},
-          {"snapshot", config_.pose_correction.applied
-                           ? json::parse(config_.pose_correction.snapshot_json)
+        {"position_correction",
+         {{"applied", config_.position_correction.applied},
+          {"file", config_.position_correction.file.string()},
+          {"snapshot", config_.position_correction.applied
+                           ? json::parse(config_.position_correction.snapshot_json)
                            : json(nullptr)}}},
         {"marker_grid",
          {{"map_file", map_.path().string()},

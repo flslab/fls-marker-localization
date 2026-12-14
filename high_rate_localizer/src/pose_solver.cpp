@@ -8,6 +8,14 @@
 namespace flsloc {
 namespace {
 
+// Published position only; grid_drone_position keeps the raw solve.
+void correctPosition(PoseSolution &result, bool applied,
+                     const cv::Matx33d &rotation, const cv::Vec3d &translation) {
+  if (!applied) return;
+  result.drone_position_world = rotation * result.grid_drone_position + translation;
+  result.position_correction_applied = true;
+}
+
 struct PnpSolverDefinition {
   int opencv_method;
   std::size_t minimum_correspondences;
@@ -140,7 +148,7 @@ PoseSolver::PoseSolver(const ApplicationConfig &config)
                     (static_cast<float>(config.camera.height) - 1.0F) * 0.5F),
       camera_to_drone_(config.camera_to_drone_rotation),
       camera_position_drone_(config.camera_position_drone_flu),
-      correction_(config.pose_correction) {}
+      position_correction_(config.position_correction) {}
 
 std::optional<cv::Matx33d> PoseSolver::sharedAttitudeDroneToGrid(
     const cv::Vec4d &drone_quaternion_xyzw) const {
@@ -148,11 +156,7 @@ std::optional<cv::Matx33d> PoseSolver::sharedAttitudeDroneToGrid(
   if (!drone_to_world) {
     return std::nullopt;
   }
-  if (!correction_.applied) {
-    return *drone_to_world;
-  }
-  return correction_.world_rotation.t() * (*drone_to_world) *
-         correction_.sa_attitude_rotation;
+  return *drone_to_world;
 }
 
 cv::Matx33d PoseSolver::worldToCameraFromDrone(
@@ -467,18 +471,9 @@ PoseSolution PoseSolver::solveWithPnp(const std::vector<MatchedPoint> &matches,
                      camera_position_drone_,
                      std::string(toString(pnp_solver_)) + "_refined_lm",
                      candidate->reprojection_rms);
-    if (correction_.applied) {
-      // T_WO = A * T_GO * B: world registration and PnP body correction.
-      const cv::Matx33d &a = correction_.world_rotation;
-      const cv::Matx33d corrected = a * drone_to_world * correction_.pnp_body_rotation;
-      result.drone_position_world =
-          a * (result.grid_drone_position +
-               drone_to_world * correction_.pnp_body_translation) +
-          correction_.world_translation;
-      result.drone_rpy = rpyFromRotation(corrected);
-      result.drone_quaternion_xyzw = quaternionFromRotation(corrected);
-      result.correction_applied = true;
-    }
+    correctPosition(result, position_correction_.applied,
+                    position_correction_.pnp_rotation,
+                    position_correction_.pnp_translation);
     return result;
   }
   return {};
@@ -505,21 +500,11 @@ PoseSolver::solveWithAttitude(const std::vector<MatchedPoint> &matches,
   }
   const double error = reprojectionRms(object_points, image_points,
                                        expected_rotation, translation);
-  if (!correction_.applied) {
-    return makeSolution(expected_rotation, translation, *drone_to_world,
-                        camera_position_drone_, "known_rotation", error);
-  }
-  PoseSolution result = makeSolution(
-      expected_rotation, translation, drone_to_grid,
-      camera_position_drone_ + correction_.sa_lever_correction,
-      "known_rotation", error);
-  // Published SA keeps the controller attitude; only the position moves into W.
-  result.drone_position_world =
-      correction_.world_rotation * result.grid_drone_position +
-      correction_.world_translation;
-  result.drone_rpy = rpyFromRotation(*drone_to_world);
-  result.drone_quaternion_xyzw = quaternionFromRotation(*drone_to_world);
-  result.correction_applied = true;
+  PoseSolution result = makeSolution(expected_rotation, translation, *drone_to_world,
+                                     camera_position_drone_, "known_rotation", error);
+  correctPosition(result, position_correction_.applied,
+                  position_correction_.shared_attitude_rotation,
+                  position_correction_.shared_attitude_translation);
   return result;
 }
 

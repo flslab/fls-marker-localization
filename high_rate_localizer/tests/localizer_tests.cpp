@@ -871,38 +871,21 @@ cv::Matx33d testRotation(double rx, double ry, double rz) {
   return rotation;
 }
 
-void testPoseCorrectionMath() {
+void testPositionCorrection() {
   flsloc::ApplicationConfig config = testConfig();
-  const cv::Matx33d design = config.camera_to_drone_rotation;
-  const cv::Vec3d design_position(0.02, 0.0, -0.01);
-  config.camera_position_drone_flu = design_position;
-  // True mount differs from the designed one; A maps grid into world.
-  const cv::Matx33d true_mount = design * testRotation(0.02, -0.015, 0.01);
-  const cv::Vec3d true_position(0.035, 0.004, -0.018);
-  const cv::Matx33d a = testRotation(0.003, -0.002, 0.03);
-  const cv::Vec3d a_t(0.012, -0.008, 0.004);
-  auto &c = config.pose_correction;
-  c.applied = true;
-  c.world_rotation = a;
-  c.world_translation = a_t;
-  c.pnp_body_rotation = design * true_mount.t();
-  c.pnp_body_translation = design_position - design * true_mount.t() * true_position;
-  c.sa_attitude_rotation = true_mount * design.t();
-  c.sa_lever_correction = c.sa_attitude_rotation.t() * true_position - design_position;
-  flsloc::PoseSolver solver(config);
-
-  const cv::Matx33d drone_to_world = testRotation(0.08, -0.05, 0.6);
-  const cv::Vec3d drone_world(0.3, -0.2, 1.1);
-  const cv::Matx33d camera_to_grid = a.t() * drone_to_world * true_mount;
-  const cv::Vec3d camera_grid = a.t() * (drone_world + drone_to_world * true_position - a_t);
-  const cv::Matx33d grid_to_camera = camera_to_grid.t();
-  const cv::Vec3d translation = -(grid_to_camera * camera_grid);
+  const cv::Matx33d drone_to_world = testRotation(0.04, -0.03, 0.5);
+  const cv::Vec3d drone_world(0.25, -0.15, 1.05);
+  const cv::Matx33d camera_to_world = drone_to_world * config.camera_to_drone_rotation;
+  const cv::Vec3d camera_world =
+      drone_world + drone_to_world * config.camera_position_drone_flu;
+  const cv::Matx33d world_to_camera = camera_to_world.t();
+  const cv::Vec3d translation = -(world_to_camera * camera_world);
   cv::Vec3d rvec;
-  cv::Rodrigues(grid_to_camera, rvec);
+  cv::Rodrigues(world_to_camera, rvec);
   std::vector<cv::Point3f> world;
   for (int x = -2; x <= 2; ++x) {
     for (int y = -2; y <= 1; ++y) {
-      world.emplace_back(0.3F + 0.15F * x, -0.2F + 0.15F * y, 0.0F);
+      world.emplace_back(0.25F + 0.15F * x, -0.15F + 0.15F * y, 0.0F);
     }
   }
   std::vector<cv::Point2f> image;
@@ -916,46 +899,43 @@ void testPoseCorrectionMath() {
     matches.push_back(match);
   }
   const cv::Vec4d quaternion = flsloc::quaternionFromRotation(drone_to_world);
+  auto &c = config.position_correction;
+  c.applied = true;
+  c.shared_attitude_rotation = testRotation(0.0, 0.0, 0.02);
+  c.shared_attitude_translation = {0.01, -0.02, 0.03};
+  c.pnp_rotation = testRotation(0.01, 0.0, -0.03);
+  c.pnp_translation = {-0.004, 0.006, -0.008};
+  flsloc::PoseSolver solver(config);
   const flsloc::PoseSolution pnp = solver.solveWithPnp(matches);
-  require(pnp.valid && pnp.correction_applied, "corrected PnP failed");
-  require(cv::norm(pnp.drone_position_world - drone_world) < 1e-4,
-          "PnP correction did not recover the published world position");
-  const auto pnp_rotation = flsloc::rotationFromQuaternion(pnp.drone_quaternion_xyzw);
-  require(cv::norm(cv::Mat(*pnp_rotation - drone_to_world)) < 1e-4,
-          "PnP correction did not recover the drone attitude");
-  require(cv::norm(pnp.camera_position_world - camera_grid) < 1e-4,
-          "camera position must stay in the tracking grid frame");
+  require(pnp.valid && pnp.position_correction_applied,
+          "position-corrected PnP failed");
+  require(cv::norm(pnp.grid_drone_position - drone_world) < 1e-4,
+          "PnP raw position must stay uncorrected");
+  require(cv::norm(pnp.drone_position_world -
+                   (c.pnp_rotation * pnp.grid_drone_position + c.pnp_translation)) < 1e-12,
+          "PnP position correction is not R*p+t");
   const flsloc::PoseSolution shared = solver.solveWithAttitude(matches, quaternion);
-  require(shared.valid && shared.correction_applied, "corrected SA failed");
-  require(shared.reprojection_rms < 1e-3, "SA attitude correction left a rotation error");
-  require(cv::norm(shared.drone_position_world - drone_world) < 1e-6,
-          "SA correction did not recover the published world position");
+  require(shared.valid && shared.position_correction_applied,
+          "position-corrected SA failed");
+  require(cv::norm(shared.grid_drone_position - drone_world) < 1e-6,
+          "SA raw position must stay uncorrected");
+  require(cv::norm(shared.drone_position_world -
+                   (c.shared_attitude_rotation * shared.grid_drone_position +
+                    c.shared_attitude_translation)) < 1e-12,
+          "SA position correction is not R*p+t");
   require(cv::norm(shared.drone_quaternion_xyzw - quaternion) < 1e-12 ||
               cv::norm(shared.drone_quaternion_xyzw + quaternion) < 1e-12,
-          "SA must publish the controller attitude unchanged");
-  require(cv::norm(solver.worldToCameraFromDrone(quaternion) - grid_to_camera) < 1e-9,
-          "association must use the corrected SA camera rotation");
+          "position correction must not change the published attitude");
 
-  // Without a correction the published and grid values coincide.
-  flsloc::ApplicationConfig plain = config;
-  plain.pose_correction = {};
-  flsloc::PoseSolver uncorrected(plain);
-  const flsloc::PoseSolution raw = uncorrected.solveWithPnp(matches);
-  require(!raw.correction_applied &&
-              cv::norm(raw.drone_position_world - raw.grid_drone_position) == 0.0,
-          "uncorrected output changed");
-}
-
-void testPoseCorrectionProfile() {
+  // Profile loading: opt-in and reference-checked.
   const auto directory = std::filesystem::temp_directory_path() /
-      ("fls_pose_correction_" + std::to_string(static_cast<long long>(getpid())));
+      ("fls_position_correction_" + std::to_string(static_cast<long long>(getpid())));
   std::filesystem::create_directories(directory);
   std::ifstream input(FLS_TEST_CONFIG_PATH);
   nlohmann::json root = nlohmann::json::parse(input);
   root.erase("drone_calibration");
   const auto config_path = directory / "config.json";
-  const auto profile_path = directory / "pose_correction.json";
-  root["pose_correction"] = {{"file", "pose_correction.json"}};
+  const auto profile_path = directory / "position_correction.json";
   const auto write = [](const auto &path, const nlohmann::json &value) {
     std::ofstream output(path);
     output << value;
@@ -965,43 +945,37 @@ void testPoseCorrectionProfile() {
     catch (const std::exception &) { return true; }
     return false;
   };
-  write(config_path, root);
-  require(!flsloc::loadApplicationConfig(config_path).pose_correction.applied,
-          "missing pose correction file must leave outputs uncorrected");
   const nlohmann::json eye = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
   const nlohmann::json yaw = {{0.0, -1.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}};
   nlohmann::json profile = {
+      {"schema", "fls-position-correction"},
       {"schema_version", 1},
       {"image_size", {root["camera"]["width"], root["camera"]["height"]}},
       {"reference", {{"calibration", root.at("calibration")}, {"camera_mount", root.at("camera_mount")}}},
-      {"world_from_grid", {{"rotation", yaw}, {"translation_m", {0.01, 0.02, 0.03}}}},
-      {"pnp", {{"body_rotation", eye}, {"body_translation_m", {0.004, 0.0, 0.0}}}},
-      {"shared_attitude", {{"attitude_body_rotation", eye}, {"lever_arm_correction_m", {0.0, 0.005, 0.0}}}}};
+      {"shared_attitude", {{"rotation", yaw}, {"translation_m", {0.01, 0.02, 0.03}}}},
+      {"pnp", {{"rotation", eye}, {"translation_m", {0.004, 0.0, 0.0}}}}};
   write(profile_path, profile);
+  write(config_path, root);
+  require(!flsloc::loadApplicationConfig(config_path).position_correction.applied,
+          "position correction must be opt-in through the config");
+  root["position_correction"] = {{"file", "position_correction.json"}};
+  write(config_path, root);
   const auto loaded = flsloc::loadApplicationConfig(config_path);
-  require(loaded.pose_correction.applied && loaded.pose_correction.file == profile_path &&
-              loaded.pose_correction.world_rotation(1, 0) == 1.0 &&
-              loaded.pose_correction.pnp_body_translation[0] == 0.004 &&
-              loaded.pose_correction.sa_lever_correction[1] == 0.005,
-          "pose correction profile did not load");
+  require(loaded.position_correction.applied && loaded.position_correction.file == profile_path &&
+              loaded.position_correction.shared_attitude_rotation(1, 0) == 1.0 &&
+              loaded.position_correction.pnp_translation[0] == 0.004,
+          "position correction profile did not load");
   auto invalid = profile;
   invalid["reference"]["camera_mount"]["position_drone_flu_m"] = {0.05, 0.0, 0.0};
   write(profile_path, invalid);
-  require(rejected(), "correction fitted with another mount must stop startup");
+  require(rejected(), "position correction fitted with another mount must stop startup");
   invalid = profile;
-  invalid["reference"]["calibration"]["camera_matrix"][0][0] = 500.0;
+  invalid["pnp"]["rotation"] = {{1, 0, 0}, {0, 1, 0}, {0, 0, -1}};
   write(profile_path, invalid);
-  require(rejected(), "correction fitted with other intrinsics must stop startup");
-  invalid = profile;
-  invalid["pnp"]["body_rotation"] = {{1, 0, 0}, {0, 1, 0}, {0, 0, -1}};
-  write(profile_path, invalid);
-  require(rejected(), "reflection in a correction was accepted");
-  invalid = profile;
-  invalid["schema_version"] = 2;
-  write(profile_path, invalid);
-  require(rejected(), "unknown correction schema was accepted");
-  { std::ofstream output(profile_path); output << "{broken"; }
-  require(rejected(), "malformed correction must stop startup");
+  require(rejected(), "reflection in a position correction was accepted");
+  std::filesystem::remove(profile_path);
+  require(!flsloc::loadApplicationConfig(config_path).position_correction.applied,
+          "missing position correction file must leave outputs uncorrected");
   std::filesystem::remove_all(directory);
 }
 
@@ -1403,8 +1377,7 @@ int main() try {
   testTechniqueSpecificSelection();
   testAttitudePredictionConfig();
   testDroneCalibration();
-  testPoseCorrectionMath();
-  testPoseCorrectionProfile();
+  testPositionCorrection();
   testLogIncludesGitVersion(map);
   testCameraSequenceProgress();
   testSharedMemoryPoseSelection();

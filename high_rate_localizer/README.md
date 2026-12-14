@@ -103,17 +103,13 @@ the intrinsics are physically accurate. Calibrate each camera/lens and sensor
 mode independently before interpreting a fitted camera mount as a physical
 measurement.
 
-An optional pose correction (`pose_correction.file`, by default
-`~/.config/fls-localizer/pose_correction.json`) keeps the configured mount and
-applies per-technique corrections fitted against Vicon by
-`pose_correction/run.sh`: PnP publishes `A · T_grid_drone · B`; shared attitude
-uses the corrected camera rotation `A_R^T R_fc C R_mount` inside its translation
-solve, adds `t_sa` to the lever arm, and publishes `A · p` with the controller
-attitude unchanged. Logged and shared-memory `drone_*` values are corrected;
-`camera_*` stay in the grid frame used for tracking, and
-`grid_drone_position_m` keeps the uncorrected drone position. A missing file
-leaves poses uncorrected. A profile fitted with a different lens or mount stops
-startup. See [../pose_correction/README.md](../pose_correction/README.md).
+An optional position correction (`position_correction.file`, by default
+`~/.config/fls-localizer/position_correction.json`) applies one rigid transform
+per technique to the published drone position, `p = R_k · p_raw + t_k`, fitted
+against Vicon by `lightbender/orchestrator/pose_calibration.py`. Attitudes and
+`camera_*` values are unchanged, and `grid_drone_position_m` keeps the raw
+position. A missing file leaves positions uncorrected. A profile fitted with a
+different lens, mount or image size stops startup.
 
 Native recordings also preserve camera source counters, original buffer and
 sensor timestamps, actual exposure/gain metadata, host completion/read times,

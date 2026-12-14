@@ -13,8 +13,8 @@
   "drone_calibration": {
     "file": "~/.config/fls-localizer/calibration.json"
   },
-  "pose_correction": {
-    "file": "~/.config/fls-localizer/pose_correction.json"
+  "position_correction": {
+    "file": "~/.config/fls-localizer/position_correction.json"
   },
   "calibration": {
     "camera_matrix": [

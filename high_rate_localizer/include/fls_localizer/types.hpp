@@ -92,9 +92,9 @@ struct PoseSolution {
   double camera_to_plane_distance = 0.0;
   double reprojection_rms = std::numeric_limits<double>::infinity();
   // camera_* stay in the marker-grid frame used for tracking. drone_* are the
-  // published/logged values after any pose correction; grid_drone_* keep the
-  // grid-frame drone pose before the published-world/body correction.
-  bool correction_applied = false;
+  // published/logged values; grid_drone_* keep the raw grid-frame drone pose.
+  // drone_position_world = R_k * grid_drone_position + t_k (PositionCorrection).
+  bool position_correction_applied = false;
   cv::Vec3d grid_drone_position{};
   cv::Vec4d grid_drone_quaternion_xyzw{0.0, 0.0, 0.0, 1.0};
 };

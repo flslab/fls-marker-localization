@@ -89,7 +89,7 @@ private:
   cv::Point2f frame_center_;
   cv::Matx33d camera_to_drone_;
   cv::Vec3d camera_position_drone_;
-  PoseCorrection correction_;
+  PositionCorrection position_correction_;
   using MarkerKey = std::tuple<int, int, int, int, int, int, int>;
   std::array<std::set<MarkerKey>, 2> previous_pose_points_;
 };

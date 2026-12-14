@@ -212,8 +212,8 @@ std::filesystem::path resolveProfilePath(std::filesystem::path file,
   return std::filesystem::absolute(file).lexically_normal();
 }
 
-// The corrections are only valid for the exact lens and mount they were fitted
-// with; a mismatch is a configuration error rather than a silent skip.
+// A correction is only valid for the exact lens and mount it was fitted with;
+// a mismatch is a configuration error rather than a silent skip.
 void requireSameReference(const json &reference, const ApplicationConfig &config) {
   ApplicationConfig expected = config;
   readCalibration(reference.at("calibration"), expected);
@@ -230,24 +230,27 @@ void requireSameReference(const json &reference, const ApplicationConfig &config
   }
 }
 
-void applyPoseCorrection(const json &root, const std::filesystem::path &config_path,
-                         ApplicationConfig &config) {
-  if (!root.contains("pose_correction") || root.at("pose_correction").is_null()) {
+// Explicit opt-in: only configs with position_correction.file use it; a
+// missing file leaves positions uncorrected (the state before calibration).
+void applyPositionCorrection(const json &root, const std::filesystem::path &config_path,
+                             ApplicationConfig &config) {
+  if (!root.contains("position_correction") || root.at("position_correction").is_null()) {
     return;
   }
-  auto &correction = config.pose_correction;
-  correction.file = root.at("pose_correction").value("file", std::string{});
+  auto &correction = config.position_correction;
+  correction.file = root.at("position_correction").value("file", std::string{});
   if (correction.file.empty()) {
     return;
   }
-  correction.file = resolveProfilePath(correction.file, config_path, "pose_correction.file");
+  correction.file = resolveProfilePath(correction.file, config_path, "position_correction.file");
   if (!std::filesystem::exists(correction.file)) return;
   try {
     std::ifstream input(correction.file);
     if (!input) throw std::runtime_error("unable to open file");
     const json content = json::parse(input);
-    if (content.value("schema_version", 0) != 1) {
-      throw std::runtime_error("unsupported schema_version");
+    if (content.value("schema", std::string{}) != "fls-position-correction" ||
+        content.value("schema_version", 0) != 1) {
+      throw std::runtime_error("unsupported schema or schema_version");
     }
     const auto &size = content.at("image_size");
     if (!size.is_array() || size.size() != 2 || size[0].get<int>() != config.camera.width ||
@@ -255,21 +258,20 @@ void applyPoseCorrection(const json &root, const std::filesystem::path &config_p
       throw std::runtime_error("image_size differs from configured camera mode");
     }
     requireSameReference(content.at("reference"), config);
-    PoseCorrection candidate = correction;
-    const auto &world = content.at("world_from_grid");
-    candidate.world_rotation = readRotation(world.at("rotation"), "world_from_grid.rotation");
-    candidate.world_translation = readFiniteVec3(world.at("translation_m"), "world_from_grid.translation_m");
-    const auto &pnp = content.at("pnp");
-    candidate.pnp_body_rotation = readRotation(pnp.at("body_rotation"), "pnp.body_rotation");
-    candidate.pnp_body_translation = readFiniteVec3(pnp.at("body_translation_m"), "pnp.body_translation_m");
+    PositionCorrection candidate = correction;
     const auto &shared = content.at("shared_attitude");
-    candidate.sa_attitude_rotation = readRotation(shared.at("attitude_body_rotation"), "shared_attitude.attitude_body_rotation");
-    candidate.sa_lever_correction = readFiniteVec3(shared.at("lever_arm_correction_m"), "shared_attitude.lever_arm_correction_m");
+    candidate.shared_attitude_rotation =
+        readRotation(shared.at("rotation"), "shared_attitude.rotation");
+    candidate.shared_attitude_translation =
+        readFiniteVec3(shared.at("translation_m"), "shared_attitude.translation_m");
+    const auto &pnp = content.at("pnp");
+    candidate.pnp_rotation = readRotation(pnp.at("rotation"), "pnp.rotation");
+    candidate.pnp_translation = readFiniteVec3(pnp.at("translation_m"), "pnp.translation_m");
     candidate.snapshot_json = content.dump();
     candidate.applied = true;
     correction = candidate;
   } catch (const std::exception &error) {
-    throw std::runtime_error("pose correction " + correction.file.string() + ": " + error.what());
+    throw std::runtime_error("position correction " + correction.file.string() + ": " + error.what());
   }
 }
 
@@ -412,7 +414,7 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
 
   readCameraMount(root.at("camera_mount"), config);
   applyDroneCalibration(root, path, config);
-  applyPoseCorrection(root, path, config);
+  applyPositionCorrection(root, path, config);
 
   config.grid_file = root.at("grid_file").get<std::string>();
   if (config.grid_file.is_relative()) {

@@ -83,22 +83,18 @@ struct DroneCalibration {
   std::string snapshot_json = "{}";
 };
 
-// Optional per-technique output corrections fitted against Vicon with the
-// configured (designed) mount; see pose_correction/README.md.
-//   published PnP:  T_WO = A * T_GO_pnp * B_pnp
-//   SA solve:       R_GO = A_R^T * R_W_fc * C ; lever = mount + t_sa ;
-//   published SA:   p_W = A * p_GO,  attitude = R_W_fc (unchanged)
-// A maps the marker-grid frame G into the published world W.
-struct PoseCorrection {
+// Optional per-technique rigid correction of the published drone position,
+// fitted against Vicon by lightbender/orchestrator/pose_calibration.py:
+//   p_published = R_k * p_raw + t_k,   k in {shared_attitude, pnp}
+// p_raw (grid_drone_position) and all attitudes are left unchanged.
+struct PositionCorrection {
   std::filesystem::path file;
   bool applied = false;
   std::string snapshot_json = "{}";
-  cv::Matx33d world_rotation = cv::Matx33d::eye();
-  cv::Vec3d world_translation{0.0, 0.0, 0.0};
-  cv::Matx33d pnp_body_rotation = cv::Matx33d::eye();
-  cv::Vec3d pnp_body_translation{0.0, 0.0, 0.0};
-  cv::Matx33d sa_attitude_rotation = cv::Matx33d::eye();
-  cv::Vec3d sa_lever_correction{0.0, 0.0, 0.0};
+  cv::Matx33d shared_attitude_rotation = cv::Matx33d::eye();
+  cv::Vec3d shared_attitude_translation{0.0, 0.0, 0.0};
+  cv::Matx33d pnp_rotation = cv::Matx33d::eye();
+  cv::Vec3d pnp_translation{0.0, 0.0, 0.0};
 };
 
 struct ApplicationConfig {
@@ -112,7 +108,7 @@ struct ApplicationConfig {
                                        0.0, 0.0,  0.0, -1.0};
   cv::Vec3d camera_position_drone_flu{0.0, 0.0, 0.0};
   DroneCalibration drone_calibration;
-  PoseCorrection pose_correction;
+  PositionCorrection position_correction;
   std::filesystem::path grid_file;
   std::string shared_memory_name = "/fls_localizer_v3";
   PoseTechnique shared_memory_pose_technique = PoseTechnique::SharedAttitude;
