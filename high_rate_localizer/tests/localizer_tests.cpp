@@ -176,6 +176,47 @@ void testPnpRefinement() {
           "refined PnP pose still exceeds the expected reprojection error");
 }
 
+void testBootstrapPnpWithMapOffset() {
+  flsloc::ApplicationConfig config = testConfig();
+  config.tracking.pnp_solver = flsloc::PnpSolver::Ippe;
+  config.calibration.camera_matrix = (cv::Mat_<double>(3, 3) <<
+      479.86756806084406, 0, 327.1241219749431,
+      0, 479.65961561474376, 200.96492607463068, 0, 0, 1);
+  config.calibration.distortion = (cv::Mat_<double>(5, 1) <<
+      0.2153449847084352, -0.546028649434045, 0.0019451425270748423,
+      -0.0008423325303544982, 0.4550648302784932);
+  // First decoded ring reconstructed from lb8's 2026-12-14 11:06:25 run.
+  const std::array<cv::Point3f, 4> world{{
+      {-0.453F, -0.453F, 0}, {-0.453F, -0.477F, 0},
+      {-0.477F, -0.477F, 0}, {-0.477F, -0.453F, 0}}};
+  const std::array<cv::Point2f, 4> image{{
+      {159.127F, 36.2222F}, {474.177F, 36.6936F},
+      {476.683F, 350.183F}, {160.828F, 350.828F}}};
+  std::vector<flsloc::MatchedPoint> matches;
+  for (std::size_t index = 0; index < world.size(); ++index) {
+    flsloc::MatchedPoint match;
+    match.world = world[index];
+    match.image = image[index];
+    matches.push_back(match);
+  }
+
+  flsloc::PoseSolver solver(config);
+  const auto global = solver.solveInitial(matches, 0.045);
+  require(global.valid && global.reprojection_rms <= 5.0,
+          "off-origin IPPE bootstrap failed the original reprojection gate");
+
+  const cv::Vec3d offset(0.465, 0.465, 0);
+  for (auto &match : matches) {
+    match.world.x += static_cast<float>(offset[0]);
+    match.world.y += static_cast<float>(offset[1]);
+  }
+  const auto shifted = solver.solveInitial(matches, 0.045);
+  require(shifted.valid && shifted.reprojection_rms <= 5.0 &&
+              cv::norm(shifted.camera_position_world -
+                       global.camera_position_world - offset) < 1e-4,
+          "IPPE pose did not follow the map origin translation");
+}
+
 void testPnpSolverChoices() {
   flsloc::ApplicationConfig config = testConfig();
   const std::array<cv::Point3f, 4> world{
@@ -1348,6 +1389,7 @@ int main() try {
   testBlink(map);
   testPose(map);
   testPnpRefinement();
+  testBootstrapPnpWithMapOffset();
   testPnpSolverChoices();
   testPnpCorrespondenceLimit();
   testPosePointSelectionHysteresis();

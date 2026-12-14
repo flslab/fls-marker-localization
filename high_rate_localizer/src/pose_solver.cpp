@@ -278,12 +278,29 @@ PoseSolver::selectPnpCandidate(const std::vector<cv::Point3f> &object_points,
       object_points.size() != image_points.size()) {
     return std::nullopt;
   }
+  // A small tile far from the map origin can leave IPPE/LM in a poor local
+  // minimum. Solve around the centroid and convert back before pose checks.
+  cv::Vec3d origin{};
+  std::vector<cv::Point3f> centered_points;
+  if (pnp_solver_ == PnpSolver::Ippe) {
+    for (const auto &point : object_points) {
+      origin += cv::Vec3d(point.x, point.y, point.z);
+    }
+    origin *= 1.0 / static_cast<double>(object_points.size());
+    centered_points.reserve(object_points.size());
+    for (const auto &point : object_points) {
+      centered_points.emplace_back(point.x - origin[0], point.y - origin[1],
+                                   point.z - origin[2]);
+    }
+  }
+  const auto &solve_points =
+      centered_points.empty() ? object_points : centered_points;
   std::vector<cv::Mat> rvecs;
   std::vector<cv::Mat> tvecs;
   int count = 0;
   try {
     count = cv::solvePnPGeneric(
-        object_points, image_points, camera_matrix_, distortion_, rvecs, tvecs,
+        solve_points, image_points, camera_matrix_, distortion_, rvecs, tvecs,
         false, static_cast<cv::SolvePnPMethod>(definition.opencv_method));
   } catch (const cv::Exception &) {
     return std::nullopt;
@@ -300,7 +317,7 @@ PoseSolver::selectPnpCandidate(const std::vector<cv::Point3f> &object_points,
     rvecs[index].convertTo(refined_rvec, CV_64F);
     tvecs[index].convertTo(refined_tvec, CV_64F);
     try {
-      cv::solvePnPRefineLM(object_points, image_points, camera_matrix_,
+      cv::solvePnPRefineLM(solve_points, image_points, camera_matrix_,
                            distortion_, refined_rvec, refined_tvec);
     } catch (const cv::Exception &) {
       continue;
@@ -309,9 +326,9 @@ PoseSolver::selectPnpCandidate(const std::vector<cv::Point3f> &object_points,
     cv::Mat rotation_mat;
     cv::Rodrigues(refined_rvec, rotation_mat);
     const cv::Matx33d rotation = matx(rotation_mat);
-    const cv::Vec3d translation{refined_tvec.at<double>(0),
-                                refined_tvec.at<double>(1),
-                                refined_tvec.at<double>(2)};
+    const cv::Vec3d translation =
+        cv::Vec3d(refined_tvec.at<double>(0), refined_tvec.at<double>(1),
+                  refined_tvec.at<double>(2)) - rotation * origin;
     const cv::Vec3d camera_position = -(rotation.t() * translation);
     if (!std::isfinite(camera_position[2]) ||
         camera_position[2] <= object_points.front().z) {
