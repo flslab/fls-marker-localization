@@ -5,6 +5,7 @@
 #include "fls_localizer/hypergrid.hpp"
 #include "fls_localizer/pipeline.hpp"
 #include "fls_localizer/pose_solver.hpp"
+#include "fls_localizer/publication.hpp"
 #include "fls_localizer/shared_memory.hpp"
 #include "fls_localizer/trajectory.hpp"
 
@@ -542,6 +543,9 @@ void testTrajectory() {
   first.poses.shared_attitude.accepted = true;
   first.poses.shared_attitude.drone_position_world = {1.1, 1.8, 3.3};
   first.tracking_pose_technique = flsloc::PoseTechnique::SharedAttitude;
+  // The evaluator scores the published position.
+  first.publication.valid = true;
+  first.publication.position = {1.1, 1.8, 3.3};
   evaluator.evaluate(trajectory.sample(0), first);
   const double first_squared_error = 0.01 + 0.04 + 0.09;
   require(std::abs(first.ground_truth.position_rmse_frame_m -
@@ -554,6 +558,8 @@ void testTrajectory() {
   second.poses.shared_attitude.drone_position_world =
       trajectory.sample(1).position_world_flu;
   second.tracking_pose_technique = flsloc::PoseTechnique::SharedAttitude;
+  second.publication.valid = true;
+  second.publication.position = trajectory.sample(1).position_world_flu;
   evaluator.evaluate(trajectory.sample(1), second);
   require(std::abs(second.ground_truth.position_rmse_cumulative_m -
                    std::sqrt(first_squared_error / 2.0)) < 1e-12,
@@ -1127,22 +1133,245 @@ void testCameraSequenceProgress() {
           "valid uint32 counter rollover must retain its small forward delta");
 }
 
-void testSharedMemoryPoseSelection() {
-  flsloc::FrameResult tracking;
-  tracking.state = flsloc::LocalizerState::HyperGridTracking;
-  tracking.poses.shared_attitude.drone_position_world = {1.0, 2.0, 3.0};
-  tracking.poses.pnp.drone_position_world = {4.0, 5.0, 6.0};
-  require(tracking.sharedMemoryPose(flsloc::PoseTechnique::SharedAttitude)
-                  .drone_position_world[0] == 1.0,
-          "shared-memory selection ignored shared_attitude configuration");
-  require(tracking.sharedMemoryPose(flsloc::PoseTechnique::Pnp)
-                  .drone_position_world[0] == 4.0,
-          "shared-memory selection ignored pnp configuration");
+flsloc::FrameResult trackingFrame(double timestamp, std::size_t pnp_markers,
+                                  const cv::Vec3d &sa_position,
+                                  const cv::Vec3d &pnp_position,
+                                  bool pnp_accepted = true) {
+  flsloc::FrameResult frame;
+  frame.timestamp = timestamp;
+  frame.state = flsloc::LocalizerState::HyperGridTracking;
+  frame.tracking_pose_technique = flsloc::PoseTechnique::SharedAttitude;
+  frame.poses.shared_attitude.valid = true;
+  frame.poses.shared_attitude.accepted = true;
+  frame.poses.shared_attitude.reprojection_rms = 0.4;
+  frame.poses.shared_attitude.drone_position_world = sa_position;
+  frame.poses.pnp.valid = pnp_accepted;
+  frame.poses.pnp.accepted = pnp_accepted;
+  frame.poses.pnp.reprojection_rms = 0.3;
+  frame.poses.pnp.drone_position_world = pnp_position;
+  // A square of markers spanning 300 px.
+  for (std::size_t index = 0; index < pnp_markers; ++index) {
+    flsloc::MatchedPoint point;
+    point.image = {static_cast<float>(100 + 300 * (index % 2)),
+                   static_cast<float>(50 + 300 * ((index / 2) % 2))};
+    frame.pnp_matched.push_back(point);
+  }
+  return frame;
+}
+
+void testPublicationModes() {
+  flsloc::FrameResult tracking =
+      trackingFrame(1.0, 30, {1.0, 2.0, 3.0}, {4.0, 5.0, 6.0});
+  flsloc::PublicationConfig fixed;
+  fixed.mode = flsloc::PublicationMode::SharedAttitude;
+  flsloc::PublicationSelector sa(fixed);
+  sa.update(tracking);
+  require(tracking.publication.valid &&
+              tracking.publication.position[0] == 1.0,
+          "fixed shared_attitude publication did not publish SA");
+  fixed.mode = flsloc::PublicationMode::Pnp;
+  flsloc::PublicationSelector pnp(fixed);
+  pnp.update(tracking);
+  require(tracking.publication.position[0] == 4.0,
+          "fixed pnp publication did not publish PnP");
 
   tracking.state = flsloc::LocalizerState::InitialPoseReady;
-  require(tracking.sharedMemoryPose(flsloc::PoseTechnique::SharedAttitude)
-                  .drone_position_world[0] == 4.0,
-          "initial bootstrap pose was not selected from PnP");
+  flsloc::PublicationSelector automatic(flsloc::PublicationConfig{});
+  automatic.update(tracking);
+  require(tracking.publication.valid &&
+              tracking.publication.technique == flsloc::PoseTechnique::Pnp &&
+              tracking.publication.position[0] == 4.0,
+          "initial bootstrap pose was not published from PnP");
+}
+
+void testAutomaticPublicationSwitchIsBumpless() {
+  flsloc::PublicationConfig config;
+  flsloc::PublicationSelector selector(config);
+  const double dt = 1.0 / 120.0;
+  // Corrected techniques disagree by 6 mm in x and 2 mm in z.
+  const cv::Vec3d sa{0.500, 0.200, 1.000};
+  const cv::Vec3d pnp{0.506, 0.200, 1.002};
+  double time = 0.0;
+  flsloc::FrameResult frame;
+
+  // Below the entry gate: SA stays published.
+  for (int index = 0; index < 50; ++index, time += dt) {
+    frame = trackingFrame(time, config.pnp_enter_markers - 1, sa, pnp);
+    selector.update(frame);
+    require(frame.publication.technique ==
+                    flsloc::PoseTechnique::SharedAttitude &&
+                cv::norm(frame.publication.position - sa) < 1e-12,
+            "PnP was published below the marker entry gate");
+  }
+  // Entry needs pnp_enter_frames consecutive qualified frames.
+  for (int index = 1; index < config.pnp_enter_frames; ++index, time += dt) {
+    frame = trackingFrame(time, config.pnp_enter_markers, sa, pnp);
+    selector.update(frame);
+    require(frame.publication.technique ==
+                flsloc::PoseTechnique::SharedAttitude,
+            "PnP was published before the qualification window");
+  }
+  frame = trackingFrame(time, config.pnp_enter_markers, sa, pnp);
+  selector.update(frame);
+  time += dt;
+  require(frame.publication.switched &&
+              frame.publication.technique == flsloc::PoseTechnique::Pnp &&
+              frame.publication.phase == flsloc::PublicationPhase::Blending,
+          "qualified PnP was not published");
+  require(cv::norm(frame.publication.position - sa) < 1e-9,
+          "switch to PnP introduced a published position step");
+
+  // The offset is removed at the configured rates, never faster.
+  cv::Vec3d previous = frame.publication.position;
+  double largest_xy_step = 0.0;
+  int frames = 0;
+  while (frame.publication.phase == flsloc::PublicationPhase::Blending &&
+         frames < 1000) {
+    frame = trackingFrame(time, 30, sa, pnp);
+    selector.update(frame);
+    const cv::Vec3d step = frame.publication.position - previous;
+    largest_xy_step = std::max(largest_xy_step, std::hypot(step[0], step[1]));
+    previous = frame.publication.position;
+    time += dt;
+    ++frames;
+  }
+  require(frame.publication.phase == flsloc::PublicationPhase::Steady &&
+              cv::norm(frame.publication.position - pnp) < 1e-12,
+          "blend did not converge to the PnP position");
+  require(largest_xy_step <= config.blend_rate_xy_mps * dt + 1e-12,
+          "blend exceeded its horizontal rate limit");
+  require(frames >= static_cast<int>(0.006 / (config.blend_rate_xy_mps * dt)),
+          "blend finished faster than its rate limit permits");
+
+  // Short dips below the exit gate are tolerated.
+  for (int index = 1; index < config.pnp_exit_frames; ++index, time += dt) {
+    // Degraded PnP is bridged with SA + disagreement, not published.
+    frame = trackingFrame(time, config.pnp_exit_markers - 1, sa,
+                          pnp + cv::Vec3d(0.02, 0.0, 0.0));
+    selector.update(frame);
+    require(!frame.publication.switched &&
+                std::string(frame.publication.reason) ==
+                    "pnp_degraded_bridge" &&
+                cv::norm(frame.publication.position - pnp) < 1e-9,
+            "degraded PnP was published during the exit hysteresis");
+  }
+  frame = trackingFrame(time, config.pnp_exit_markers - 1, sa,
+                        pnp + cv::Vec3d(0.02, 0.0, 0.0));
+  selector.update(frame);
+  time += dt;
+  require(frame.publication.switched &&
+              frame.publication.technique ==
+                  flsloc::PoseTechnique::SharedAttitude &&
+              cv::norm(frame.publication.position - pnp) < 1e-9,
+          "release to SA was not bumpless");
+
+  // Re-enter, then lose PnP entirely: SA is published on the same frame
+  // with the smoothed disagreement, so the stream has no gap.
+  for (int index = 0; index < 400; ++index, time += dt) {
+    frame = trackingFrame(time, 30, sa, pnp);
+    selector.update(frame);
+  }
+  require(frame.publication.technique == flsloc::PoseTechnique::Pnp &&
+              frame.publication.phase == flsloc::PublicationPhase::Steady,
+          "PnP was not re-acquired");
+  frame = trackingFrame(time, 30, sa, pnp, false);
+  selector.update(frame);
+  require(frame.publication.valid &&
+              frame.publication.technique ==
+                  flsloc::PoseTechnique::SharedAttitude &&
+              cv::norm(frame.publication.position - pnp) < 1e-6,
+          "rejected PnP did not fall back to SA without a step");
+
+  // Lost resets the stream to plain SA.
+  frame.state = flsloc::LocalizerState::Lost;
+  selector.update(frame);
+  require(frame.publication.phase == flsloc::PublicationPhase::Steady &&
+              cv::norm(frame.publication.position - sa) < 1e-12,
+          "lost did not reset the publication offset");
+}
+
+void testCollapsedPnpReleasesImmediately() {
+  flsloc::PublicationConfig config;
+  flsloc::PublicationSelector selector(config);
+  const double dt = 1.0 / 120.0;
+  const cv::Vec3d sa{0.0, 0.0, 1.0};
+  const cv::Vec3d pnp{0.004, 0.0, 1.0};
+  double time = 0.0;
+  flsloc::FrameResult frame;
+  for (int index = 0; index < 400; ++index, time += dt) {
+    frame = trackingFrame(time, 30, sa, pnp);
+    selector.update(frame);
+  }
+  require(frame.publication.technique == flsloc::PoseTechnique::Pnp &&
+              frame.publication.phase == flsloc::PublicationPhase::Steady,
+          "PnP was not published in steady state");
+  // The subset collapses and PnP jumps 3 cm: release on this frame, and
+  // continue from the well-conditioned disagreement, not from the jump.
+  frame = trackingFrame(time, config.pnp_release_markers - 1, sa,
+                        pnp + cv::Vec3d(0.03, 0.0, 0.0));
+  selector.update(frame);
+  require(frame.publication.switched &&
+              frame.publication.technique ==
+                  flsloc::PoseTechnique::SharedAttitude &&
+              cv::norm(frame.publication.position - pnp) < 1e-9,
+          "collapsed PnP subset was not released without a step");
+}
+
+void testInconsistentPnpIsNotPublished() {
+  flsloc::PublicationConfig config;
+  flsloc::PublicationSelector selector(config);
+  const double dt = 1.0 / 120.0;
+  for (int index = 0; index < 200; ++index) {
+    // PnP alternates by +-3 cm around SA: large count, but inconsistent.
+    const double jitter = index % 2 == 0 ? 0.03 : -0.03;
+    flsloc::FrameResult frame = trackingFrame(
+        index * dt, 40, {0.0, 0.0, 1.0}, {jitter, 0.0, 1.0});
+    selector.update(frame);
+    require(frame.publication.technique ==
+                flsloc::PoseTechnique::SharedAttitude,
+            "PnP inconsistent with SA was published");
+  }
+}
+
+void testPublicationConfig() {
+  const auto load = [](const nlohmann::json &overrides) {
+    nlohmann::json config =
+        nlohmann::json::parse(std::ifstream(FLS_TEST_CONFIG_PATH));
+    config["grid_file"] = FLS_TEST_GRID_PATH;
+    config.erase("shared_memory_pose_technique");
+    config.update(overrides);
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("flsloc_publication_" +
+                       std::to_string(static_cast<long long>(getpid())) +
+                       ".json");
+    std::ofstream(path) << config.dump();
+    try {
+      auto loaded = flsloc::loadApplicationConfig(path);
+      std::filesystem::remove(path);
+      return loaded;
+    } catch (...) {
+      std::filesystem::remove(path);
+      throw;
+    }
+  };
+  require(load(nlohmann::json::object()).publication.mode ==
+              flsloc::PublicationMode::Automatic,
+          "automatic publication is not the default");
+  const auto tuned = load({{"shared_memory_pose_technique", "automatic"},
+                           {"pose_technique_selection",
+                            {{"pnp_enter_markers", 20},
+                             {"pnp_exit_markers", 14}}}});
+  require(tuned.publication.pnp_enter_markers == 20 &&
+              tuned.publication.pnp_exit_markers == 14,
+          "pose_technique_selection was not applied");
+  bool rejected = false;
+  try {
+    load({{"pose_technique_selection",
+           {{"pnp_enter_markers", 10}, {"pnp_exit_markers", 14}}}});
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  require(rejected, "exit marker gate above the entry gate was accepted");
 }
 
 void testSharedMemoryAbiForYawCorrection() {
@@ -1184,7 +1413,7 @@ void testClosestSharedAttitude() {
   }
   close(probe);
   shm_unlink(name.c_str());
-  flsloc::SharedMemory memory(name, flsloc::PoseTechnique::SharedAttitude);
+  flsloc::SharedMemory memory(name);
   const int descriptor = shm_open(name.c_str(), O_RDWR, 0600);
   require(descriptor >= 0, "could not open test shared memory");
   void *raw = mmap(nullptr, sizeof(flsloc::shared::Layout),
@@ -1251,9 +1480,7 @@ void testClosestSharedAttitude() {
               tie.landing_tile_j == 4,
           "controller metadata was not read with the attitude history");
 
-  flsloc::SharedMemory predicted(name,
-                                 flsloc::PoseTechnique::SharedAttitude, true,
-                                 0.03);
+  flsloc::SharedMemory predicted(name, true, 0.03);
   const flsloc::ControllerInput interpolated =
       predicted.readController(10.01);
   require(interpolated.alignment.effective_timestamp == 10.01 &&
@@ -1380,7 +1607,11 @@ int main() try {
   testPositionCorrection();
   testLogIncludesGitVersion(map);
   testCameraSequenceProgress();
-  testSharedMemoryPoseSelection();
+  testPublicationModes();
+  testAutomaticPublicationSwitchIsBumpless();
+  testCollapsedPnpReleasesImmediately();
+  testInconsistentPnpIsNotPublished();
+  testPublicationConfig();
   testSharedMemoryAbiForYawCorrection();
   testClosestSharedAttitude();
   std::cout << "all high-rate localizer tests passed" << std::endl;

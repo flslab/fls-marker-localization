@@ -71,7 +71,11 @@ struct alignas(64) LocalizerBlock {
   float pnp_reprojection_rms;
   float pnp_image_span_px;
   std::uint8_t yaw_error_valid;
-  std::uint8_t yaw_error_padding[3];
+  // Former padding (ignored by older readers): 0 = shared attitude, 1 = PnP;
+  // 0 = steady, 1 = blending a technique-change offset.
+  std::uint8_t published_pose_technique;
+  std::uint8_t publication_phase;
+  std::uint8_t yaw_error_padding;
   std::uint32_t sequence_end;
   std::uint32_t checksum;
   std::uint8_t reserved[16];
@@ -102,6 +106,8 @@ static_assert(offsetof(AttitudeSample, checksum) == 44);
 static_assert(sizeof(LocalizerBlock) == 128);
 static_assert(offsetof(LocalizerBlock, yaw_error) == 88);
 static_assert(offsetof(LocalizerBlock, yaw_error_valid) == 100);
+static_assert(offsetof(LocalizerBlock, published_pose_technique) == 101);
+static_assert(offsetof(LocalizerBlock, publication_phase) == 102);
 static_assert(offsetof(LocalizerBlock, sequence_end) == 104);
 static_assert(offsetof(LocalizerBlock, checksum) == 108);
 static_assert(offsetof(Layout, attitudes) == 128);
@@ -114,8 +120,8 @@ namespace flsloc {
 
 class SharedMemory {
 public:
-  SharedMemory(const std::string &name, PoseTechnique pose_technique);
-  SharedMemory(const std::string &name, PoseTechnique pose_technique,
+  explicit SharedMemory(const std::string &name);
+  SharedMemory(const std::string &name,
                bool attitude_prediction_enabled,
                double maximum_attitude_prediction_s);
   ~SharedMemory();

@@ -10,8 +10,11 @@
 namespace flsloc {
 
 enum class PnpSolver { Ippe, Sqpnp, Iterative, Epnp, Ap3p };
+// Which tracking pose is published to the controller.
+enum class PublicationMode { Automatic, SharedAttitude, Pnp };
 
 const char *toString(PnpSolver solver);
+const char *toString(PublicationMode mode);
 
 struct CameraConfig {
   int width = 640;
@@ -67,6 +70,31 @@ struct TrackingConfig {
   double maximum_attitude_prediction_s = 0.012;
 };
 
+// Automatic SA/PnP publication (PublicationSelector). PnP is published after
+// pnp_enter_frames consecutive frames in which its own subset has at least
+// pnp_enter_markers markers, spans pnp_min_image_span_px, reprojects within
+// pnp_max_reprojection_px and agrees with SA within
+// max_disagreement_spread_m (RMS spread of the corrected difference). It is
+// released after pnp_exit_frames consecutive frames below pnp_exit_markers or
+// failing another gate, and immediately when PnP is rejected or its subset
+// falls below pnp_release_markers.
+struct PublicationConfig {
+  PublicationMode mode = PublicationMode::Automatic;
+  std::size_t pnp_enter_markers = 16;
+  std::size_t pnp_exit_markers = 12;
+  std::size_t pnp_release_markers = 8;
+  double pnp_min_image_span_px = 100.0;
+  double pnp_max_reprojection_px = 0.8;
+  int pnp_enter_frames = 12;
+  int pnp_exit_frames = 6;
+  double max_disagreement_spread_m = 0.015;
+  // Rate at which a technique-change offset is removed.
+  double blend_rate_xy_mps = 0.02;
+  double blend_rate_z_mps = 0.01;
+  // Smoothing factor of the disagreement estimate, per frame.
+  double disagreement_smoothing = 0.2;
+};
+
 struct OutputConfig {
   std::filesystem::path directory = "logs/high_rate_localizer";
   double annotated_video_fps = 30.0;
@@ -111,7 +139,7 @@ struct ApplicationConfig {
   PositionCorrection position_correction;
   std::filesystem::path grid_file;
   std::string shared_memory_name = "/fls_localizer_v3";
-  PoseTechnique shared_memory_pose_technique = PoseTechnique::SharedAttitude;
+  PublicationConfig publication;
   int default_landing_tile_i = 0;
   int default_landing_tile_j = 0;
   double video_test_landing_time_s = 16.0;
@@ -120,5 +148,7 @@ struct ApplicationConfig {
 // An optional drone_calibration.file overrides inline calibration and mount.
 // Missing files or omitted paths preserve the inline settings in all callers.
 ApplicationConfig loadApplicationConfig(const std::filesystem::path &path);
+// Only the publication entries of a configuration file (offline replay).
+PublicationConfig loadPublicationConfig(const std::filesystem::path &path);
 
 } // namespace flsloc

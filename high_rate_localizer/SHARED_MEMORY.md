@@ -78,11 +78,20 @@ The localizer writes:
   only for accepted HyperGrid PnP solutions paired with a synchronized FC
   attitude; the controller applies the final quality and temporal gates.
 
-`shared_memory_pose_technique` in the localizer JSON chooses whether normal
-tracking samples contain the accepted `shared_attitude` or `pnp` pose. The
-initial pose always comes from PnP because it is the input used to initialize
-the controller EKF; only after that reset can the controller provide shared
-attitude. The shared-memory ABI is unchanged by this selection.
+`shared_memory_pose_technique` in the localizer JSON chooses what normal
+tracking samples contain: `automatic` (per-frame SA/PnP selection with
+bumpless switching, see README), `shared_attitude` or `pnp`. The initial pose
+always comes from PnP because it is the input used to initialize the
+controller EKF; only after that reset can the controller provide shared
+attitude. Selection is local to the localizer; the controller does not
+request it.
+
+Two former padding bytes after `yaw_error_valid` report the decision, inside
+the checksummed payload: `published_pose_technique` (offset 101, `0=shared
+attitude`, `1=PnP`) and `publication_phase` (offset 102, `0=steady`,
+`1=blending`). Older readers that skip the padding are unaffected, so the
+ABI version stays 3. During blending the published position deliberately
+differs from the technique's own pose by the remaining switch offset.
 
 `pose_source` is `0=none`, `1=MyGrid`, `2=HyperGrid`.
 `mygrid_request` is `0=blink`, `1=static`, `2=off`.

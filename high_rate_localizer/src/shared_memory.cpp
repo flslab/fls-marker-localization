@@ -1,5 +1,6 @@
 #include "fls_localizer/shared_memory.hpp"
 #include "fls_localizer/pose_solver.hpp"
+#include "fls_localizer/publication.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,23 +51,6 @@ double wrapAngle(double angle) {
   return std::remainder(angle, 2.0 * CV_PI);
 }
 
-float imageSpan(const std::vector<MatchedPoint> &matched) {
-  if (matched.size() < 2) {
-    return 0.0F;
-  }
-  float minimum_x = matched.front().image.x;
-  float maximum_x = minimum_x;
-  float minimum_y = matched.front().image.y;
-  float maximum_y = minimum_y;
-  for (const MatchedPoint &point : matched) {
-    minimum_x = std::min(minimum_x, point.image.x);
-    maximum_x = std::max(maximum_x, point.image.x);
-    minimum_y = std::min(minimum_y, point.image.y);
-    maximum_y = std::max(maximum_y, point.image.y);
-  }
-  return std::min(maximum_x - minimum_x, maximum_y - minimum_y);
-}
-
 std::optional<cv::Vec4d> slerp(const cv::Vec4d &first,
                                const cv::Vec4d &second, double alpha) {
   const auto normalized_first = normalizeQuaternion(first);
@@ -101,11 +85,9 @@ std::optional<cv::Vec4d> slerp(const cv::Vec4d &first,
 
 class SharedMemory::Impl {
 public:
-  Impl(const std::string &name, PoseTechnique pose_technique,
-       bool attitude_prediction_enabled,
+  Impl(const std::string &name, bool attitude_prediction_enabled,
        double maximum_attitude_prediction_s)
-      : pose_technique_(pose_technique),
-        attitude_prediction_enabled_(attitude_prediction_enabled),
+      : attitude_prediction_enabled_(attitude_prediction_enabled),
         maximum_attitude_prediction_s_(maximum_attitude_prediction_s) {
     descriptor_ = shm_open(name.c_str(), O_CREAT | O_RDWR, 0660);
     if (descriptor_ < 0 ||
@@ -309,7 +291,9 @@ public:
   }
 
   void publish(const FrameResult &result) {
-    const PoseSolution &pose = result.sharedMemoryPose(pose_technique_);
+    // PublicationSelector decided the technique and the (offset) position.
+    const Publication &publication = result.publication;
+    const PoseSolution &pose = result.poses.forTechnique(publication.technique);
     shared::LocalizerBlock block{};
     block.pose_sequence = pose_sequence_;
     block.frame_id = result.frame_id;
@@ -320,7 +304,10 @@ public:
     block.state = static_cast<std::uint8_t>(result.state);
     block.pose_source = static_cast<std::uint8_t>(result.source);
     block.mygrid_request = static_cast<std::uint8_t>(result.mygrid_request);
-    block.pose_valid = pose.accepted ? 1 : 0;
+    block.pose_valid = publication.valid ? 1 : 0;
+    block.published_pose_technique =
+        static_cast<std::uint8_t>(publication.technique);
+    block.publication_phase = static_cast<std::uint8_t>(publication.phase);
     block.tile_i = result.tile_i;
     block.tile_j = result.tile_j;
     block.processing_ms = static_cast<float>(result.processing_ms);
@@ -343,16 +330,16 @@ public:
       block.pnp_image_span_px = imageSpan(result.pnp_matched);
       block.yaw_error_valid = 1;
     }
-    if (pose.accepted) {
+    if (publication.valid) {
       ++pose_sequence_;
       block.pose_sequence = pose_sequence_;
-      block.x = static_cast<float>(pose.drone_position_world[0]);
-      block.y = static_cast<float>(pose.drone_position_world[1]);
-      block.z = static_cast<float>(pose.drone_position_world[2]);
-      block.qx = static_cast<float>(pose.drone_quaternion_xyzw[0]);
-      block.qy = static_cast<float>(pose.drone_quaternion_xyzw[1]);
-      block.qz = static_cast<float>(pose.drone_quaternion_xyzw[2]);
-      block.qw = static_cast<float>(pose.drone_quaternion_xyzw[3]);
+      block.x = static_cast<float>(publication.position[0]);
+      block.y = static_cast<float>(publication.position[1]);
+      block.z = static_cast<float>(publication.position[2]);
+      block.qx = static_cast<float>(publication.quaternion_xyzw[0]);
+      block.qy = static_cast<float>(publication.quaternion_xyzw[1]);
+      block.qz = static_cast<float>(publication.quaternion_xyzw[2]);
+      block.qw = static_cast<float>(publication.quaternion_xyzw[3]);
       block.initial_yaw = static_cast<float>(pose.drone_rpy[2]);
       block.reprojection_rms = static_cast<float>(pose.reprojection_rms);
     }
@@ -382,20 +369,16 @@ private:
   int descriptor_ = -1;
   shared::Layout *layout_ = nullptr;
   std::uint32_t pose_sequence_ = 0;
-  PoseTechnique pose_technique_ = PoseTechnique::SharedAttitude;
   bool attitude_prediction_enabled_ = false;
   double maximum_attitude_prediction_s_ = 0.012;
 };
 
+SharedMemory::SharedMemory(const std::string &name)
+    : SharedMemory(name, false, 0.012) {}
 SharedMemory::SharedMemory(const std::string &name,
-                           PoseTechnique pose_technique)
-    : SharedMemory(name, pose_technique, false, 0.012) {}
-SharedMemory::SharedMemory(const std::string &name,
-                           PoseTechnique pose_technique,
                            bool attitude_prediction_enabled,
                            double maximum_attitude_prediction_s)
-    : impl_(std::make_unique<Impl>(name, pose_technique,
-                                  attitude_prediction_enabled,
+    : impl_(std::make_unique<Impl>(name, attitude_prediction_enabled,
                                   maximum_attitude_prediction_s)) {}
 SharedMemory::~SharedMemory() = default;
 ControllerInput SharedMemory::readController(double camera_timestamp) const {

@@ -1,4 +1,5 @@
 #include "fls_localizer/debug_output.hpp"
+#include "fls_localizer/publication.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -91,6 +92,61 @@ json markerIds(const std::vector<MatchedPoint> &subset) {
   return ids;
 }
 
+const cv::Scalar kSharedAttitudeColor(255, 200, 0); // BGR: azure
+const cv::Scalar kPnpColor(255, 0, 255);             // BGR: magenta
+
+cv::Scalar techniqueColor(PoseTechnique technique) {
+  return technique == PoseTechnique::Pnp ? kPnpColor : kSharedAttitudeColor;
+}
+
+// Bottom-left: the technique sent to the drone. Bottom-right: symbol legend.
+void drawPublicationBanner(cv::Mat &image, const FrameResult &result,
+                           const PublicationConfig &config) {
+  const Publication &publication = result.publication;
+  std::ostringstream text;
+  text << "TX ";
+  if (!publication.valid) {
+    text << "none";
+  } else {
+    text << (publication.technique == PoseTechnique::Pnp ? "PnP" : "SA");
+    if (std::string(publication.reason) == "bootstrap") {
+      text << " bootstrap";
+    } else if (!publication.automatic) {
+      text << " fixed";
+    }
+    if (publication.phase == PublicationPhase::Blending) {
+      text << std::fixed << std::setprecision(1) << "  blend "
+           << 1000.0 * cv::norm(publication.offset) << " mm";
+    }
+    if (publication.automatic &&
+        publication.technique == PoseTechnique::SharedAttitude &&
+        publication.pnp_qualified_frames > 0) {
+      text << "  pnp " << publication.pnp_qualified_frames << "/"
+           << config.pnp_enter_frames;
+    }
+  }
+  const cv::Scalar fill = publication.valid
+                              ? techniqueColor(publication.technique)
+                              : cv::Scalar(110, 110, 110);
+  int baseline = 0;
+  const cv::Size size = cv::getTextSize(text.str(), cv::FONT_HERSHEY_SIMPLEX,
+                                        0.6, 2, &baseline);
+  const cv::Point origin(12, image.rows - 14);
+  cv::rectangle(image, origin + cv::Point(-6, -size.height - 7),
+                origin + cv::Point(size.width + 6, baseline + 5), fill,
+                cv::FILLED);
+  cv::putText(image, text.str(), origin, cv::FONT_HERSHEY_SIMPLEX, 0.6,
+              cv::Scalar(0, 0, 0), 2, cv::LINE_AA);
+
+  const cv::Point legend(image.cols - 120, image.rows - 18);
+  cv::circle(image, legend, 4, kSharedAttitudeColor, cv::FILLED, cv::LINE_AA);
+  cv::putText(image, "SA", legend + cv::Point(10, 5), cv::FONT_HERSHEY_SIMPLEX,
+              0.45, kSharedAttitudeColor, 1, cv::LINE_AA);
+  cv::circle(image, legend + cv::Point(60, 0), 9, kPnpColor, 2, cv::LINE_AA);
+  cv::putText(image, "PnP", legend + cv::Point(73, 5),
+              cv::FONT_HERSHEY_SIMPLEX, 0.45, kPnpColor, 1, cv::LINE_AA);
+}
+
 json poseJson(const PoseSolution &pose, PoseTechnique technique,
               PoseSource source, std::size_t markers_used,
               const json &used_marker_ids) {
@@ -175,38 +231,36 @@ cv::Mat DebugOutput::annotate(const cv::Mat &image,
     } else if (blob.classification == PoseSource::MyGrid) {
       color = cv::Scalar(0, 165, 255);
     }
-    cv::circle(annotated, blob.center, 8, color, 2, cv::LINE_AA);
-    if (blob.used_for_pose) {
-      cv::line(annotated, blob.center + cv::Point2f(-5, 0),
-               blob.center + cv::Point2f(5, 0), cv::Scalar(255, 255, 255), 1,
-               cv::LINE_AA);
-      cv::line(annotated, blob.center + cv::Point2f(0, -5),
-               blob.center + cv::Point2f(0, 5), cv::Scalar(255, 255, 255), 1,
-               cv::LINE_AA);
-    }
+    cv::circle(annotated, blob.center, 8, color, 1, cv::LINE_AA);
   }
-  const PoseTechnique output_technique =
-      result.sharedMemoryPoseTechnique(config_.shared_memory_pose_technique);
-  const PoseSolution &output_pose =
-      result.sharedMemoryPose(config_.shared_memory_pose_technique);
+  // Technique subsets: SA = filled dot, PnP = outer ring. A marker used by
+  // both carries both symbols.
+  for (const MatchedPoint &point : result.pnp_matched) {
+    cv::circle(annotated, point.image, 12, kPnpColor, 2, cv::LINE_AA);
+  }
+  for (const MatchedPoint &point : result.shared_attitude_matched) {
+    cv::circle(annotated, point.image, 5, kSharedAttitudeColor, cv::FILLED,
+               cv::LINE_AA);
+  }
+
+  const Publication &publication = result.publication;
   const std::string line =
-      std::string(toString(result.state)) +
-      "  pose=" + toString(output_technique) + "  " + toString(result.source) +
+      std::string(toString(result.state)) + "  " + toString(result.source) +
       "  sa=" + std::to_string(result.shared_attitude_matched.size()) +
       " pnp=" + std::to_string(result.pnp_matched.size()) + "  " +
       std::to_string(result.processing_ms).substr(0, 4) + " ms";
   cv::putText(annotated, line, {12, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.5,
               cv::Scalar(80, 255, 80), 1, cv::LINE_AA);
-  if (output_pose.accepted) {
+  if (publication.valid) {
     std::ostringstream pose;
     pose << std::fixed << std::setprecision(3) << "FLU ["
-         << output_pose.drone_position_world[0] << ", "
-         << output_pose.drone_position_world[1] << ", "
-         << output_pose.drone_position_world[2]
-         << "]  rms=" << output_pose.reprojection_rms;
+         << publication.position[0] << ", " << publication.position[1] << ", "
+         << publication.position[2]
+         << "]  rms=" << publication.reprojection_rms;
     cv::putText(annotated, pose.str(), {12, 46}, cv::FONT_HERSHEY_SIMPLEX, 0.45,
                 cv::Scalar(80, 255, 80), 1, cv::LINE_AA);
   }
+  drawPublicationBanner(annotated, result, config_.publication);
   if (result.ground_truth.available) {
     std::ostringstream rmse;
     rmse << std::fixed << std::setprecision(4) << "position RMSE xyz  frame=";
@@ -387,8 +441,23 @@ json DebugOutput::metadata() const {
             config_.camera_position_drone_flu[1],
             config_.camera_position_drone_flu[2]}},
           {"shared_memory_position", "drone_position_world_FLU"},
-          {"shared_memory_pose_technique",
-           toString(config_.shared_memory_pose_technique)},
+          {"shared_memory_pose_technique", toString(config_.publication.mode)},
+          {"pose_technique_selection",
+           {{"pnp_enter_markers", config_.publication.pnp_enter_markers},
+            {"pnp_exit_markers", config_.publication.pnp_exit_markers},
+            {"pnp_release_markers", config_.publication.pnp_release_markers},
+            {"pnp_min_image_span_px",
+             config_.publication.pnp_min_image_span_px},
+            {"pnp_max_reprojection_px",
+             config_.publication.pnp_max_reprojection_px},
+            {"pnp_enter_frames", config_.publication.pnp_enter_frames},
+            {"pnp_exit_frames", config_.publication.pnp_exit_frames},
+            {"max_disagreement_spread_m",
+             config_.publication.max_disagreement_spread_m},
+            {"blend_rate_xy_mps", config_.publication.blend_rate_xy_mps},
+            {"blend_rate_z_mps", config_.publication.blend_rate_z_mps},
+            {"disagreement_smoothing",
+             config_.publication.disagreement_smoothing}}},
           {"pnp_solver", toString(config_.tracking.pnp_solver)},
           {"shared_attitude_max_points",
            pointLimitJson(config_.tracking.shared_attitude_max_points)},
@@ -440,10 +509,7 @@ json DebugOutput::frameJson(const FrameResult &result) const {
   }
 
   const PoseSolution &tracking_pose = result.trackingPose();
-  const PoseTechnique shared_memory_technique =
-      result.sharedMemoryPoseTechnique(config_.shared_memory_pose_technique);
-  const PoseSolution &shared_memory_pose =
-      result.sharedMemoryPose(config_.shared_memory_pose_technique);
+  const Publication &publication = result.publication;
   json frame = {{"time", rounded(result.timestamp)},
                 {"frame_id", result.frame_id},
                 {"camera_timing", cameraTimingJson(result.camera_timing)},
@@ -457,9 +523,26 @@ json DebugOutput::frameJson(const FrameResult &result) const {
                   {"tracking_pose_technique",
                    toString(result.tracking_pose_technique)},
                   {"shared_memory_pose_technique",
-                   toString(shared_memory_technique)},
-                  {"shared_memory_pose_accepted",
-                   shared_memory_pose.accepted},
+                   toString(publication.technique)},
+                  {"shared_memory_pose_accepted", publication.valid},
+                  {"publication",
+                   {{"valid", publication.valid},
+                    {"technique", toString(publication.technique)},
+                    {"automatic", publication.automatic},
+                    {"phase", toString(publication.phase)},
+                    {"switched", publication.switched},
+                    {"reason", publication.reason},
+                    {"position_world_flu_m", vec3(publication.position)},
+                    {"offset_m", vec3(publication.offset)},
+                    {"pnp_qualified", publication.pnp_qualified},
+                    {"pnp_qualified_frames", publication.pnp_qualified_frames},
+                    {"pnp_disqualified_frames",
+                     publication.pnp_disqualified_frames},
+                    {"pnp_image_span_px",
+                     rounded(imageSpan(result.pnp_matched), 1000.0)},
+                    {"pnp_minus_sa_m", vec3(publication.disagreement)},
+                    {"pnp_minus_sa_spread_m",
+                     rounded(publication.disagreement_spread_m)}}},
                   {"pose_accepted_by_technique",
                    {{"shared_attitude", result.poses.shared_attitude.accepted},
                     {"pnp", result.poses.pnp.accepted}}},

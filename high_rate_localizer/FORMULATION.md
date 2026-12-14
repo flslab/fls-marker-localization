@@ -512,7 +512,43 @@ $$
 This is the height used to obtain a field of view spanning a $2\times2$
 lattice footprint with a 10% margin.
 
-## 9. Pipeline summary
+## 9. Published-pose selection
+
+Let ${}^{W}\hat{\mathbf p}^{SA}_k$ and ${}^{W}\hat{\mathbf p}^{PnP}_k$ be
+the corrected drone positions of the two techniques. Their disagreement
+$\mathbf d_k={}^{W}\hat{\mathbf p}^{PnP}_k-{}^{W}\hat{\mathbf p}^{SA}_k$ is
+smoothed only over frames whose PnP subset passes the exit gate:
+
+$$
+\bar{\mathbf d}_k=\bar{\mathbf d}_{k-1}+\alpha(\mathbf d_k-\bar{\mathbf d}_{k-1}),
+\qquad
+\sigma^2_k=(1-\alpha)\left(\sigma^2_{k-1}+\alpha\lVert\mathbf d_k-\bar{\mathbf d}_{k-1}\rVert^2\right).
+\tag{25}
+$$
+
+The published position is the selected technique $m_k$ plus an offset
+$\mathbf o_k$:
+${}^{W}\mathbf p^{pub}_k={}^{W}\hat{\mathbf p}^{m_k}_k+\mathbf o_k$.
+When the selection changes from technique $a$ to technique $b$ on frame $k$,
+the offset absorbs the change. Entry to PnP uses the exact
+difference, because both poses qualify on that frame. A release uses
+$\bar{\mathbf d}$, because the releasing frame is degraded:
+
+$$
+\mathbf o_k\leftarrow\mathbf o_k+{}^{W}\hat{\mathbf p}^{SA}_k-{}^{W}\hat{\mathbf p}^{PnP}_k
+\;(SA\to PnP),
+\qquad
+\mathbf o_k\leftarrow\mathbf o_k+\bar{\mathbf d}_{k}
+\;(PnP\to SA).
+\tag{26}
+$$
+
+Between changes, the horizontal and vertical parts of $\mathbf o$ shrink
+toward zero by at most $v_{xy}\Delta t$ and $v_z\Delta t$. The published
+stream is therefore continuous and converges to the selected technique at a
+bounded rate.
+
+## 10. Pipeline summary
 
 The estimator sequence is
 

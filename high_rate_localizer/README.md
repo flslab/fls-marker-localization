@@ -254,14 +254,80 @@ Set which accepted tracking pose is published to the controller in the JSON
 configuration:
 
 ```json
-"shared_memory_pose_technique": "shared_attitude"
+"shared_memory_pose_technique": "automatic"
 ```
 
-The allowed values are `shared_attitude` and `pnp`. The initial bootstrap pose
-is necessarily published from PnP because the shared attitude becomes valid
-only after the controller resets and acknowledges its EKF. The annotated-video
-position follows this same effective shared-memory technique, which is labeled
-after the state on every frame.
+The allowed values are `automatic` (the default), `shared_attitude` and `pnp`.
+The initial bootstrap pose is necessarily published from PnP because the
+shared attitude becomes valid only after the controller resets and
+acknowledges its EKF.
+
+`automatic` publishes whichever technique is more precise in the current
+frame, without input from the controller. Both poses are solved on every
+tracking frame. PnP is published while its own subset is large and well
+conditioned, and SA is published otherwise. The gates are under
+`pose_technique_selection`:
+
+```json
+"pose_technique_selection": {
+  "pnp_enter_markers": 16,
+  "pnp_exit_markers": 12,
+  "pnp_release_markers": 8,
+  "pnp_min_image_span_px": 100.0,
+  "pnp_max_reprojection_px": 0.8,
+  "pnp_enter_frames": 12,
+  "pnp_exit_frames": 6,
+  "max_disagreement_spread_m": 0.015,
+  "blend_rate_xy_mps": 0.02,
+  "blend_rate_z_mps": 0.01,
+  "disagreement_smoothing": 0.2
+}
+```
+
+- **Entry:** PnP is published after `pnp_enter_frames` consecutive frames in
+  which all of these hold: its subset has at least `pnp_enter_markers`
+  markers, its image span is at least `pnp_min_image_span_px`, its
+  reprojection RMS is within `pnp_max_reprojection_px`, and the RMS spread of
+  the corrected `PnP - SA` difference is within `max_disagreement_spread_m`.
+- **Bridging:** a PnP frame that fails the exit gate (`pnp_exit_markers`,
+  span, RMS) is never published. That frame publishes SA plus the smoothed
+  disagreement of the last well-conditioned frames.
+- **Release:** the regime returns to SA after `pnp_exit_frames` consecutive
+  degraded frames. It returns immediately when PnP is rejected or its subset
+  falls below `pnp_release_markers`.
+- **Bumpless switching:** every change keeps the published position
+  continuous through an offset equal to the current disagreement. The offset
+  is then removed at no more than `blend_rate_xy_mps` and `blend_rate_z_mps`.
+  The offset therefore always tends to the newly selected technique, and it
+  is never fed back into tracking, association or the per-technique log
+  entries. `lost` resets the offset.
+
+The defaults come from the 2026-12-14 lb8 F2 flights with position correction
+applied. Against Vicon, PnP is worse than SA below 8 markers, equal at 8–11,
+and better from 12 upward. An offline replay of those flights publishes PnP
+on about 92% of tracking frames, at 4.3 mm 3D RMS against 10.1 mm for SA
+alone. Selection compares corrected positions, so the localizer warns at
+startup when `automatic` runs without a position-correction profile.
+
+Tune the gates offline on any recorded log. It already contains both poses,
+the PnP subset and the state:
+
+```sh
+./build/fls_publication_replay --config config/localizer.json \
+  --log lb8_tracker_<tag>.json --output publication.csv
+```
+
+Each frame's `blob_grid_localization.publication` log object records the
+published technique, phase, offset, switch reason, gate counters and the
+smoothed `pnp_minus_sa_m` with its spread. `shared_memory_pose_technique`
+and `shared_memory_pose_accepted` describe the technique that was actually
+published on that frame.
+
+In the annotated video, markers used by SA are filled azure dots, and markers
+used by PnP have magenta rings. A marker used by both carries both symbols.
+The bottom-left banner, filled with the technique's color, shows the
+technique sent to the drone (`TX SA` / `TX PnP`), any remaining blend offset,
+and PnP qualification progress. `TX none` means nothing was published.
 
 Shared-attitude samples can optionally be aligned to each camera capture under
 `tracking`:

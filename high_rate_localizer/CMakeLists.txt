@@ -36,6 +36,7 @@ add_library(fls_localizer_core
   src/hypergrid.cpp
   src/trajectory.cpp
   src/pipeline.cpp
+  src/publication.cpp
   src/shared_memory.cpp
   src/debug_output.cpp)
 target_include_directories(fls_localizer_core PUBLIC include)
@@ -54,6 +55,9 @@ target_compile_definitions(fls_localizer_core PRIVATE
 
 add_executable(fls_localizer_video src/video_main.cpp)
 target_link_libraries(fls_localizer_video PRIVATE fls_localizer_core opencv_videoio)
+
+add_executable(fls_publication_replay src/replay_main.cpp)
+target_link_libraries(fls_publication_replay PRIVATE fls_localizer_core)
 
 if(FLS_LOCALIZER_ENABLE_LIBCAMERA)
   find_package(PkgConfig QUIET)

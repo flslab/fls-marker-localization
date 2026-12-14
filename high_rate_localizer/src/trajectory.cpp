@@ -166,11 +166,12 @@ void TrajectoryEvaluator::evaluate(const TrajectorySample &truth,
   evaluation.position_world_flu = truth.position_world_flu;
   evaluation.quaternion_xyzw = truth.quaternion_xyzw;
 
-  const PoseSolution &pose = result.trackingPose();
-  if (pose.accepted) {
+  // Score the position that is published to the controller.
+  const Publication &publication = result.publication;
+  if (publication.valid) {
     evaluation.pose_evaluated = true;
     evaluation.position_error_xyz =
-        pose.drone_position_world - truth.position_world_flu;
+        publication.position - truth.position_world_flu;
     const double squared_error =
         evaluation.position_error_xyz.dot(evaluation.position_error_xyz);
     evaluation.position_rmse_frame_m = std::sqrt(squared_error);

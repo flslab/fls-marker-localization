@@ -75,7 +75,8 @@ LocalizationPipeline::LocalizationPipeline(ApplicationConfig config,
       detector_(config_.detector),
       blink_decoder_(map_, config_.detector.intensity_threshold,
                      config_.tracking.projection_gate_px),
-      pose_solver_(config_), hypergrid_matcher_(map_, config_) {
+      pose_solver_(config_), hypergrid_matcher_(map_, config_),
+      publication_selector_(config_.publication) {
   const double fx = config_.calibration.camera_matrix.at<double>(0, 0);
   const double fy = config_.calibration.camera_matrix.at<double>(1, 1);
   const double height =
@@ -521,6 +522,7 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
   result.state = state_;
   result.mygrid_request = mygrid_request_;
   result.initial_pose_generation = initial_pose_generation_;
+  publication_selector_.update(result);
   result.processing_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - started)
                              .count();

@@ -6,6 +6,7 @@
 #include "fls_localizer/grid_map.hpp"
 #include "fls_localizer/hypergrid.hpp"
 #include "fls_localizer/pose_solver.hpp"
+#include "fls_localizer/publication.hpp"
 #include "fls_localizer/types.hpp"
 
 #include <opencv2/core.hpp>
@@ -54,6 +55,7 @@ private:
   BlinkDecoder blink_decoder_;
   PoseSolver pose_solver_;
   HyperGridMatcher hypergrid_matcher_;
+  PublicationSelector publication_selector_;
   LocalizerState state_ = LocalizerState::MyGridDecoding;
   MyGridRequest mygrid_request_ = MyGridRequest::Blink;
   const MyGridTile *start_tile_ = nullptr;

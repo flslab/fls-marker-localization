@@ -27,11 +27,15 @@ enum class LocalizerState : std::uint8_t {
 enum class PoseSource : std::uint8_t { None = 0, MyGrid, HyperGrid };
 enum class MyGridRequest : std::uint8_t { Blink = 0, Static, Off };
 enum class PoseTechnique : std::uint8_t { SharedAttitude = 0, Pnp };
+// Steady: published = technique pose. Blending: a technique change left an
+// offset that is being reduced to zero at a bounded rate.
+enum class PublicationPhase : std::uint8_t { Steady = 0, Blending };
 
 const char *toString(LocalizerState state);
 const char *toString(PoseSource source);
 const char *toString(MyGridRequest request);
 const char *toString(PoseTechnique technique);
+const char *toString(PublicationPhase phase);
 
 struct Blob {
   cv::Point2f center{};
@@ -125,6 +129,29 @@ struct GroundTruthEvaluation {
   std::uint64_t evaluated_pose_count = 0;
 };
 
+// What is sent to the controller for one frame (PublicationSelector).
+struct Publication {
+  bool valid = false;
+  PoseTechnique technique = PoseTechnique::SharedAttitude;
+  PublicationPhase phase = PublicationPhase::Steady;
+  // position = poses.forTechnique(technique).drone_position_world + offset.
+  cv::Vec3d position{};
+  cv::Vec3d offset{};
+  cv::Vec4d quaternion_xyzw{0.0, 0.0, 0.0, 1.0};
+  double reprojection_rms = std::numeric_limits<double>::infinity();
+  bool automatic = false;
+  // PnP precision gate for this frame and its consecutive-frame counters.
+  bool pnp_qualified = false;
+  int pnp_qualified_frames = 0;
+  int pnp_disqualified_frames = 0;
+  // Smoothed corrected PnP - SA disagreement and its RMS spread.
+  cv::Vec3d disagreement{};
+  double disagreement_spread_m = 0.0;
+  // Set on the frame where the published technique changed.
+  bool switched = false;
+  const char *reason = "";
+};
+
 struct FrameResult {
   std::uint64_t frame_id = 0;
   double timestamp = 0.0;
@@ -154,6 +181,7 @@ struct FrameResult {
   std::vector<MatchedPoint> pnp_matched;
   PoseEstimates poses;
   PoseTechnique tracking_pose_technique = PoseTechnique::Pnp;
+  Publication publication;
   GroundTruthEvaluation ground_truth;
 
   PoseSolution &trackingPose() {
@@ -163,17 +191,6 @@ struct FrameResult {
     return poses.forTechnique(tracking_pose_technique);
   }
 
-  // The initial PnP pose must be published before shared attitude exists so
-  // that the controller can reset and acknowledge its EKF.
-  PoseTechnique
-  sharedMemoryPoseTechnique(PoseTechnique configured_technique) const {
-    return state == LocalizerState::InitialPoseReady ? PoseTechnique::Pnp
-                                                     : configured_technique;
-  }
-  const PoseSolution &
-  sharedMemoryPose(PoseTechnique configured_technique) const {
-    return poses.forTechnique(sharedMemoryPoseTechnique(configured_technique));
-  }
   const std::vector<MatchedPoint> &matchedFor(PoseTechnique technique) const {
     return technique == PoseTechnique::SharedAttitude ? shared_attitude_matched
                                                       : pnp_matched;

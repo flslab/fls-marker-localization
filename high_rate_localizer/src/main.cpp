@@ -60,13 +60,21 @@ int main(int argc, char **argv) try {
             << config.camera_position_drone_flu << '\n'
             << "camera_to_drone_rotation="
             << config.camera_to_drone_rotation << std::endl;
+  std::cout << "shared_memory_pose_technique="
+            << flsloc::toString(config.publication.mode) << std::endl;
+  if (config.publication.mode == flsloc::PublicationMode::Automatic &&
+      !config.position_correction.applied) {
+    // Automatic selection compares corrected positions; without the
+    // per-technique correction each switch also changes the residual bias.
+    std::cerr << "fls_localizer: warning: automatic SA/PnP publication "
+                 "without position correction" << std::endl;
+  }
   flsloc::applyOutputTag(config.output, arguments.tag);
   flsloc::GridMap map = flsloc::GridMap::load(config.grid_file);
   flsloc::LocalizationPipeline pipeline(config, map);
   flsloc::LibcameraSource camera(config.camera);
   flsloc::SharedMemory shared_memory(
-      config.shared_memory_name, config.shared_memory_pose_technique,
-      config.tracking.attitude_prediction_enabled,
+      config.shared_memory_name, config.tracking.attitude_prediction_enabled,
       config.tracking.maximum_attitude_prediction_s);
   flsloc::DebugOutput output(config, map, "libcamera");
   std::signal(SIGINT, stop);

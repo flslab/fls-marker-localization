@@ -37,17 +37,70 @@ cv::Vec3d readVec3(const json &value, const char *field) {
           value[2].get<double>()};
 }
 
-PoseTechnique readPoseTechnique(const json &root) {
-  const std::string value =
-      root.value("shared_memory_pose_technique", "shared_attitude");
-  if (value == "shared_attitude") {
-    return PoseTechnique::SharedAttitude;
+// "shared_memory_pose_technique" selects the mode; the optional
+// "pose_technique_selection" object tunes automatic selection.
+PublicationConfig readPublication(const json &root) {
+  PublicationConfig publication;
+  const std::string mode =
+      root.value("shared_memory_pose_technique", "automatic");
+  if (mode == "automatic") {
+    publication.mode = PublicationMode::Automatic;
+  } else if (mode == "shared_attitude") {
+    publication.mode = PublicationMode::SharedAttitude;
+  } else if (mode == "pnp") {
+    publication.mode = PublicationMode::Pnp;
+  } else {
+    throw std::runtime_error("shared_memory_pose_technique must be "
+                             "automatic, shared_attitude or pnp");
   }
-  if (value == "pnp") {
-    return PoseTechnique::Pnp;
+  if (!root.contains("pose_technique_selection") ||
+      root.at("pose_technique_selection").is_null()) {
+    return publication;
   }
-  throw std::runtime_error(
-      "shared_memory_pose_technique must be shared_attitude or pnp");
+  const json &selection = root.at("pose_technique_selection");
+  publication.pnp_enter_markers = selection.value(
+      "pnp_enter_markers", publication.pnp_enter_markers);
+  publication.pnp_exit_markers =
+      selection.value("pnp_exit_markers", publication.pnp_exit_markers);
+  publication.pnp_release_markers = selection.value(
+      "pnp_release_markers", publication.pnp_release_markers);
+  publication.pnp_min_image_span_px = selection.value(
+      "pnp_min_image_span_px", publication.pnp_min_image_span_px);
+  publication.pnp_max_reprojection_px = selection.value(
+      "pnp_max_reprojection_px", publication.pnp_max_reprojection_px);
+  publication.pnp_enter_frames =
+      selection.value("pnp_enter_frames", publication.pnp_enter_frames);
+  publication.pnp_exit_frames =
+      selection.value("pnp_exit_frames", publication.pnp_exit_frames);
+  publication.max_disagreement_spread_m = selection.value(
+      "max_disagreement_spread_m", publication.max_disagreement_spread_m);
+  publication.blend_rate_xy_mps =
+      selection.value("blend_rate_xy_mps", publication.blend_rate_xy_mps);
+  publication.blend_rate_z_mps =
+      selection.value("blend_rate_z_mps", publication.blend_rate_z_mps);
+  publication.disagreement_smoothing = selection.value(
+      "disagreement_smoothing", publication.disagreement_smoothing);
+  const auto positive = [](double value) {
+    return std::isfinite(value) && value > 0.0;
+  };
+  if (publication.pnp_release_markers < 4 ||
+      publication.pnp_release_markers > publication.pnp_exit_markers ||
+      publication.pnp_exit_markers > publication.pnp_enter_markers ||
+      publication.pnp_enter_frames < 1 || publication.pnp_exit_frames < 1 ||
+      !positive(publication.pnp_max_reprojection_px) ||
+      !std::isfinite(publication.pnp_min_image_span_px) ||
+      publication.pnp_min_image_span_px < 0.0 ||
+      !positive(publication.max_disagreement_spread_m) ||
+      !positive(publication.blend_rate_xy_mps) ||
+      !positive(publication.blend_rate_z_mps) ||
+      !positive(publication.disagreement_smoothing) ||
+      publication.disagreement_smoothing > 1.0) {
+    throw std::runtime_error("pose_technique_selection contains an invalid "
+                             "bound (requires 4 <= pnp_release_markers <= "
+                             "pnp_exit_markers <= pnp_enter_markers and "
+                             "positive rates)");
+  }
+  return publication;
 }
 
 // "all" or an integer; any other value is a configuration error.
@@ -293,6 +346,18 @@ const char *toString(PnpSolver solver) {
   return "sqpnp";
 }
 
+const char *toString(PublicationMode mode) {
+  switch (mode) {
+  case PublicationMode::Automatic:
+    return "automatic";
+  case PublicationMode::SharedAttitude:
+    return "shared_attitude";
+  case PublicationMode::Pnp:
+    return "pnp";
+  }
+  return "automatic";
+}
+
 void applyOutputTag(OutputConfig &output, const std::string &tag) {
   if (tag.empty()) {
     return;
@@ -422,7 +487,7 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
   }
   config.shared_memory_name =
       root.value("shared_memory_name", config.shared_memory_name);
-  config.shared_memory_pose_technique = readPoseTechnique(root);
+  config.publication = readPublication(root);
   if (root.contains("landing_tile")) {
     config.default_landing_tile_i = root["landing_tile"].at(0).get<int>();
     config.default_landing_tile_j = root["landing_tile"].at(1).get<int>();
@@ -467,6 +532,14 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
         "processing_crop must fit within the configured camera image");
   }
   return config;
+}
+
+PublicationConfig loadPublicationConfig(const std::filesystem::path &path) {
+  std::ifstream input(path);
+  if (!input) {
+    throw std::runtime_error("unable to open configuration: " + path.string());
+  }
+  return readPublication(json::parse(input));
 }
 
 } // namespace flsloc
