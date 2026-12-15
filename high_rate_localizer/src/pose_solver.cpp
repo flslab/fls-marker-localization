@@ -10,9 +10,10 @@ namespace {
 
 // Published position only; grid_drone_position keeps the raw solve.
 void correctPosition(PoseSolution &result, bool applied,
-                     const cv::Matx33d &rotation, const cv::Vec3d &translation) {
+                     double scale, const cv::Matx33d &rotation,
+                     const cv::Vec3d &translation) {
   if (!applied) return;
-  result.drone_position_world = rotation * result.grid_drone_position + translation;
+  result.drone_position_world = scale * (rotation * result.grid_drone_position) + translation;
   result.position_correction_applied = true;
 }
 
@@ -156,7 +157,7 @@ std::optional<cv::Matx33d> PoseSolver::sharedAttitudeDroneToGrid(
   if (!drone_to_world) {
     return std::nullopt;
   }
-  return *drone_to_world;
+  return *drone_to_world * position_correction_.shared_attitude_ekf_body_rotation;
 }
 
 cv::Matx33d PoseSolver::worldToCameraFromDrone(
@@ -472,6 +473,7 @@ PoseSolution PoseSolver::solveWithPnp(const std::vector<MatchedPoint> &matches,
                      std::string(toString(pnp_solver_)) + "_refined_lm",
                      candidate->reprojection_rms);
     correctPosition(result, position_correction_.applied,
+                    position_correction_.pnp_scale,
                     position_correction_.pnp_rotation,
                     position_correction_.pnp_translation);
     return result;
@@ -500,9 +502,14 @@ PoseSolver::solveWithAttitude(const std::vector<MatchedPoint> &matches,
   }
   const double error = reprojectionRms(object_points, image_points,
                                        expected_rotation, translation);
-  PoseSolution result = makeSolution(expected_rotation, translation, *drone_to_world,
+  PoseSolution result = makeSolution(expected_rotation, translation, drone_to_grid,
                                      camera_position_drone_, "known_rotation", error);
+  // FC yaw feedback compares the estimator attitude with the independent PnP
+  // attitude. Keep that interface on the raw EKF attitude.
+  result.drone_rpy = rpyFromRotation(*drone_to_world);
+  result.drone_quaternion_xyzw = quaternionFromRotation(*drone_to_world);
   correctPosition(result, position_correction_.applied,
+                  position_correction_.shared_attitude_scale,
                   position_correction_.shared_attitude_rotation,
                   position_correction_.shared_attitude_translation);
   return result;

@@ -283,26 +283,44 @@ void requireSameReference(const json &reference, const ApplicationConfig &config
   }
 }
 
-// Explicit opt-in: only configs with position_correction.file use it; a
-// missing file leaves positions uncorrected (the state before calibration).
+double readPositionScale(const json &value, const char *field) {
+  if (value.is_number()) {
+    const double scale = value.get<double>();
+    if (std::isfinite(scale) && scale > 0.0) return scale;
+  }
+  throw std::runtime_error(std::string(field) + " must be a finite positive number");
+}
+
+// A staged calibration can activate its mount and corrections together. The
+// standalone file remains the input for existing position profiles.
 void applyPositionCorrection(const json &root, const std::filesystem::path &config_path,
                              ApplicationConfig &config) {
-  if (!root.contains("position_correction") || root.at("position_correction").is_null()) {
-    return;
-  }
   auto &correction = config.position_correction;
-  correction.file = root.at("position_correction").value("file", std::string{});
-  if (correction.file.empty()) {
-    return;
+  const json profile = config.drone_calibration.applied
+                           ? json::parse(config.drone_calibration.snapshot_json)
+                           : json::object();
+  const bool embedded = profile.contains("position_correction");
+  if (embedded) {
+    correction.file = config.drone_calibration.file;
+  } else {
+    if (!root.contains("position_correction") || root.at("position_correction").is_null()) return;
+    correction.file = root.at("position_correction").value("file", std::string{});
+    if (correction.file.empty()) return;
+    correction.file = resolveProfilePath(correction.file, config_path, "position_correction.file");
+    if (!std::filesystem::exists(correction.file)) return;
   }
-  correction.file = resolveProfilePath(correction.file, config_path, "position_correction.file");
-  if (!std::filesystem::exists(correction.file)) return;
   try {
-    std::ifstream input(correction.file);
-    if (!input) throw std::runtime_error("unable to open file");
-    const json content = json::parse(input);
+    json content;
+    if (embedded) {
+      content = profile.at("position_correction");
+    } else {
+      std::ifstream input(correction.file);
+      if (!input) throw std::runtime_error("unable to open file");
+      content = json::parse(input);
+    }
+    const int version = content.value("schema_version", 0);
     if (content.value("schema", std::string{}) != "fls-position-correction" ||
-        content.value("schema_version", 0) != 1) {
+        (version < 1 || version > 3)) {
       throw std::runtime_error("unsupported schema or schema_version");
     }
     const auto &size = content.at("image_size");
@@ -313,11 +331,23 @@ void applyPositionCorrection(const json &root, const std::filesystem::path &conf
     requireSameReference(content.at("reference"), config);
     PositionCorrection candidate = correction;
     const auto &shared = content.at("shared_attitude");
+    const auto &pnp = content.at("pnp");
+    if (version >= 2) {
+      candidate.shared_attitude_ekf_body_rotation =
+          readRotation(shared.at("ekf_body_rotation"), "shared_attitude.ekf_body_rotation");
+    } else if (shared.contains("ekf_body_rotation")) {
+      throw std::runtime_error("shared_attitude.ekf_body_rotation requires schema_version 2 or 3");
+    }
+    if (version == 3) {
+      candidate.shared_attitude_scale = readPositionScale(shared.at("scale"), "shared_attitude.scale");
+      candidate.pnp_scale = readPositionScale(pnp.at("scale"), "pnp.scale");
+    } else if (shared.contains("scale") || pnp.contains("scale")) {
+      throw std::runtime_error("position correction scale requires schema_version 3");
+    }
     candidate.shared_attitude_rotation =
         readRotation(shared.at("rotation"), "shared_attitude.rotation");
     candidate.shared_attitude_translation =
         readFiniteVec3(shared.at("translation_m"), "shared_attitude.translation_m");
-    const auto &pnp = content.at("pnp");
     candidate.pnp_rotation = readRotation(pnp.at("rotation"), "pnp.rotation");
     candidate.pnp_translation = readFiniteVec3(pnp.at("translation_m"), "pnp.translation_m");
     candidate.snapshot_json = content.dump();

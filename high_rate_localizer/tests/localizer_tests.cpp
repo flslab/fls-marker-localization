@@ -907,8 +907,10 @@ void testPositionCorrection() {
   const cv::Vec4d quaternion = flsloc::quaternionFromRotation(drone_to_world);
   auto &c = config.position_correction;
   c.applied = true;
+  c.shared_attitude_scale = 0.994;
   c.shared_attitude_rotation = testRotation(0.0, 0.0, 0.02);
   c.shared_attitude_translation = {0.01, -0.02, 0.03};
+  c.pnp_scale = 0.989;
   c.pnp_rotation = testRotation(0.01, 0.0, -0.03);
   c.pnp_translation = {-0.004, 0.006, -0.008};
   flsloc::PoseSolver solver(config);
@@ -918,20 +920,37 @@ void testPositionCorrection() {
   require(cv::norm(pnp.grid_drone_position - drone_world) < 1e-4,
           "PnP raw position must stay uncorrected");
   require(cv::norm(pnp.drone_position_world -
-                   (c.pnp_rotation * pnp.grid_drone_position + c.pnp_translation)) < 1e-12,
-          "PnP position correction is not R*p+t");
+                   (c.pnp_scale * (c.pnp_rotation * pnp.grid_drone_position) +
+                    c.pnp_translation)) < 1e-12,
+          "PnP position correction is not s*R*p+t");
   const flsloc::PoseSolution shared = solver.solveWithAttitude(matches, quaternion);
   require(shared.valid && shared.position_correction_applied,
           "position-corrected SA failed");
   require(cv::norm(shared.grid_drone_position - drone_world) < 1e-6,
           "SA raw position must stay uncorrected");
   require(cv::norm(shared.drone_position_world -
-                   (c.shared_attitude_rotation * shared.grid_drone_position +
+                   (c.shared_attitude_scale * (c.shared_attitude_rotation * shared.grid_drone_position) +
                     c.shared_attitude_translation)) < 1e-12,
-          "SA position correction is not R*p+t");
+          "SA position correction is not s*R*p+t");
   require(cv::norm(shared.drone_quaternion_xyzw - quaternion) < 1e-12 ||
               cv::norm(shared.drone_quaternion_xyzw + quaternion) < 1e-12,
           "position correction must not change the published attitude");
+
+  c.shared_attitude_ekf_body_rotation = testRotation(0.015, -0.025, 0.01);
+  const auto biased_attitude = flsloc::quaternionFromRotation(
+      drone_to_world * c.shared_attitude_ekf_body_rotation.t());
+  const flsloc::PoseSolver bias_solver(config);
+  const auto corrected_sa = bias_solver.solveWithAttitude(matches, biased_attitude);
+  const auto untouched_pnp = bias_solver.solveWithPnp(matches);
+  require(cv::norm(corrected_sa.grid_drone_position - shared.grid_drone_position) < 1e-6 &&
+              cv::norm(corrected_sa.drone_position_world - shared.drone_position_world) < 1e-6 &&
+              cv::norm(bias_solver.worldToCameraFromDrone(biased_attitude) - world_to_camera) < 1e-12,
+          "SA bias must rotate camera geometry and the mount lever before position correction");
+  require(cv::norm(corrected_sa.drone_quaternion_xyzw - biased_attitude) < 1e-12 ||
+              cv::norm(corrected_sa.drone_quaternion_xyzw + biased_attitude) < 1e-12,
+          "SA bias must preserve the raw EKF attitude for yaw feedback");
+  require(cv::norm(untouched_pnp.drone_position_world - pnp.drone_position_world) < 1e-9,
+          "SA EKF rotation must not change the PnP solve");
 
   // Profile loading: opt-in and reference-checked.
   const auto directory = std::filesystem::temp_directory_path() /
@@ -969,8 +988,50 @@ void testPositionCorrection() {
   const auto loaded = flsloc::loadApplicationConfig(config_path);
   require(loaded.position_correction.applied && loaded.position_correction.file == profile_path &&
               loaded.position_correction.shared_attitude_rotation(1, 0) == 1.0 &&
-              loaded.position_correction.pnp_translation[0] == 0.004,
+              loaded.position_correction.pnp_translation[0] == 0.004 &&
+              loaded.position_correction.shared_attitude_scale == 1.0 &&
+              loaded.position_correction.pnp_scale == 1.0,
           "position correction profile did not load");
+  const auto bundle_path = directory / "calibration.json";
+  auto bundled = profile.at("reference");
+  bundled["image_size"] = profile.at("image_size");
+  bundled["position_correction"] = profile;
+  bundled["position_correction"]["schema_version"] = 2;
+  bundled["position_correction"]["shared_attitude"]["ekf_body_rotation"] = yaw;
+  root["drone_calibration"] = {{"file", "calibration.json"}};
+  write(bundle_path, bundled);
+  write(config_path, root);
+  const auto with_bias = flsloc::loadApplicationConfig(config_path).position_correction;
+  require(with_bias.applied && with_bias.file == bundle_path &&
+              with_bias.shared_attitude_ekf_body_rotation(1, 0) == 1.0 &&
+              with_bias.shared_attitude_scale == 1.0 && with_bias.pnp_scale == 1.0,
+          "bundled position correction must load its EKF body rotation");
+  auto scaled = bundled;
+  auto &scaled_correction = scaled["position_correction"];
+  scaled_correction["shared_attitude"]["scale"] = c.shared_attitude_scale;
+  scaled_correction["pnp"]["scale"] = c.pnp_scale;
+  write(bundle_path, scaled);
+  require(rejected(), "a legacy profile with extra scale fields must fail startup");
+  scaled_correction["schema_version"] = 3;
+  write(bundle_path, scaled);
+  const auto with_scale = flsloc::loadApplicationConfig(config_path).position_correction;
+  require(with_scale.applied && with_scale.shared_attitude_scale == c.shared_attitude_scale &&
+              with_scale.pnp_scale == c.pnp_scale && with_scale.shared_attitude_ekf_body_rotation(1, 0) == 1.0,
+          "bundled position correction must load both scales and the SA EKF body rotation");
+  for (const auto &value : {nlohmann::json(0.), nlohmann::json(-1.), nlohmann::json("1.0"),
+                           nlohmann::json(true), nlohmann::json(nullptr)}) {
+    scaled_correction["pnp"]["scale"] = value;
+    write(bundle_path, scaled);
+    require(rejected(), "invalid position scale must fail startup");
+  }
+  scaled_correction["pnp"].erase("scale");
+  write(bundle_path, scaled);
+  require(rejected(), "version 3 position correction requires both scales");
+  bundled["position_correction"]["shared_attitude"].erase("ekf_body_rotation");
+  write(bundle_path, bundled);
+  require(rejected(), "staged profile with a missing EKF body rotation was accepted");
+  root.erase("drone_calibration");
+  write(config_path, root);
   auto invalid = profile;
   invalid["reference"]["camera_mount"]["position_drone_flu_m"] = {0.05, 0.0, 0.0};
   write(profile_path, invalid);

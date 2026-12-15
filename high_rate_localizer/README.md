@@ -103,13 +103,15 @@ the intrinsics are physically accurate. Calibrate each camera/lens and sensor
 mode independently before interpreting a fitted camera mount as a physical
 measurement.
 
-An optional position correction (`position_correction.file`, by default
-`~/.config/fls-localizer/position_correction.json`) applies one rigid transform
-per technique to the published drone position, `p = R_k · p_raw + t_k`, fitted
-against Vicon by `lightbender/orchestrator/pose_calibration.py`. Attitudes and
-`camera_*` values are unchanged, and `grid_drone_position_m` keeps the raw
-position. A missing file leaves positions uncorrected. A profile fitted with a
-different lens, mount or image size stops startup.
+An optional position correction maps the raw drone position to the published
+position as `p = s_k · R_k · p_raw + t_k` for each technique. Version 3
+profiles supply a positive uniform `scale` for both SA and PnP. Versions 1
+and 2 use unit scale. The correction can be embedded in the per-drone
+calibration profile or loaded via `position_correction.file` (by default
+`~/.config/fls-localizer/position_correction.json`). The raw solve remains
+available as `grid_drone_position_m`. A missing file leaves positions
+uncorrected. A profile fitted with a different lens, mount or image size
+stops startup.
 
 Native recordings also preserve camera source counters, original buffer and
 sensor timestamps, actual exposure/gain metadata, host completion/read times,

@@ -111,16 +111,19 @@ struct DroneCalibration {
   std::string snapshot_json = "{}";
 };
 
-// Optional per-technique rigid correction of the published drone position,
-// fitted against Vicon by lightbender/orchestrator/pose_calibration.py:
-//   p_published = R_k * p_raw + t_k,   k in {shared_attitude, pnp}
-// p_raw (grid_drone_position) and all attitudes are left unchanged.
+// Optional per-technique correction of the published drone position:
+//   p_published = s_k * R_k * p_raw + t_k,   k in {shared_attitude, pnp}
+// The scale applies only to the published position. SA can independently
+// use the EKF body rotation in its projection and raw pose solve.
 struct PositionCorrection {
   std::filesystem::path file;
   bool applied = false;
   std::string snapshot_json = "{}";
+  cv::Matx33d shared_attitude_ekf_body_rotation = cv::Matx33d::eye();
+  double shared_attitude_scale = 1.0;
   cv::Matx33d shared_attitude_rotation = cv::Matx33d::eye();
   cv::Vec3d shared_attitude_translation{0.0, 0.0, 0.0};
+  double pnp_scale = 1.0;
   cv::Matx33d pnp_rotation = cv::Matx33d::eye();
   cv::Vec3d pnp_translation{0.0, 0.0, 0.0};
 };
