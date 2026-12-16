@@ -228,9 +228,11 @@ markers, set under `tracking`:
 "pnp_max_points": "all"
 ```
 
-Either value is `"all"` (every associated marker) or an integer from 4 up to
-`detector.maximum_candidates`. The defaults are 4 for shared attitude and
-`"all"` for PnP. AP3P still caps PnP at 4. The former shared
+Both limits accept `"all"` (every associated marker) or an integer up to
+`detector.maximum_candidates`. The integer minimum is 2 for shared attitude
+and 4 for PnP. Shared-attitude tracking uses between 2 points and its
+configured maximum. The defaults are 4 for shared attitude and
+`"all"` for PnP. AP3P caps PnP at 4. The former shared
 `maximum_pose_points` key is rejected with a message naming the replacements.
 Logs list every associated marker in `matched_markers` with
 `used_by_shared_attitude` / `used_by_pnp` flags. Each pose entry's
@@ -383,8 +385,8 @@ each ground-truth entry records both the exact Blender quaternion and the
 | `lost` | No valid measurement within the configured loss window | Unchanged |
 | `fault` | Unrecoverable configuration or runtime error | Unchanged |
 
-During the takeoff phase, `lost` can reacquire the decoded start tile when all
-four MyGrid markers match the last accepted ground pose through the normal
+During the takeoff phase, `lost` can reacquire the decoded start tile when at
+least two MyGrid markers match the last accepted ground pose through the normal
 projection gate. This recovery path is permanently disabled after confirmed
 HyperGrid tracking or once landing begins.
 

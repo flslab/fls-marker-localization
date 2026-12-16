@@ -414,7 +414,7 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
           auto matches = matchKnownTile(
               *landing_tile, result.blobs, predicted_camera, world_to_camera,
               config_.tracking.projection_gate_px * 4.0);
-          if (matches.size() >= 4) {
+          if (matches.size() >= kMinSharedAttitudePoints) {
             TrackingSolution solution =
                 solveTrackingPoses(matches, controller.quaternion_xyzw);
             if (solution.poses.shared_attitude.accepted) {
@@ -433,7 +433,7 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
       if (!pose_used) {
         auto hyper_matches = hypergrid_matcher_.match(
             result.blobs, predicted_camera, world_to_camera);
-        if (hyper_matches.size() >= 4) {
+        if (hyper_matches.size() >= kMinSharedAttitudePoints) {
           TrackingSolution solution =
               solveTrackingPoses(hyper_matches, controller.quaternion_xyzw);
           if (solution.poses.shared_attitude.accepted) {
@@ -483,8 +483,7 @@ FrameResult LocalizationPipeline::process(std::uint64_t frame_id,
                                 : config_.tracking.projection_gate_px * 4.0;
         auto matches = matchKnownTile(*start_tile_, result.blobs,
                                       association_camera, world_to_camera, gate);
-        const std::size_t minimum_matches = recovering_start_tile ? 4 : 2;
-        if (matches.size() >= minimum_matches) {
+        if (matches.size() >= kMinSharedAttitudePoints) {
           TrackingSolution solution =
               solveTrackingPoses(matches, controller.quaternion_xyzw);
           if (solution.poses.shared_attitude.accepted) {

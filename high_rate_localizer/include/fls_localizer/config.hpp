@@ -52,6 +52,7 @@ struct ProcessingCropConfig {
 // Point limits use kAllPosePoints for "all" (every associated marker).
 inline constexpr std::size_t kAllPosePoints =
     std::numeric_limits<std::size_t>::max();
+inline constexpr std::size_t kMinSharedAttitudePoints = 2;
 
 struct TrackingConfig {
   PnpSolver pnp_solver = PnpSolver::Sqpnp;

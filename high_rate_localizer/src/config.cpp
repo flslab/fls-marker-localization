@@ -105,7 +105,7 @@ PublicationConfig readPublication(const json &root) {
 
 // "all" or an integer; any other value is a configuration error.
 std::size_t readPointLimit(const json &tracking, const char *field,
-                           std::size_t fallback) {
+                           std::size_t fallback, long long minimum) {
   if (!tracking.contains(field)) {
     return fallback;
   }
@@ -113,9 +113,10 @@ std::size_t readPointLimit(const json &tracking, const char *field,
   if (value.is_string() && value.get<std::string>() == "all") {
     return kAllPosePoints;
   }
-  if (!value.is_number_integer() || value.get<long long>() < 4) {
+  if (!value.is_number_integer() || value.get<long long>() < minimum) {
     throw std::runtime_error(std::string("tracking.") + field +
-                             " must be \"all\" or an integer of at least 4");
+                             " must be \"all\" or an integer of at least " +
+                             std::to_string(minimum));
   }
   return static_cast<std::size_t>(value.get<long long>());
 }
@@ -466,9 +467,9 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
     }
     config.tracking.shared_attitude_max_points = readPointLimit(
         tracking, "shared_attitude_max_points",
-        config.tracking.shared_attitude_max_points);
+        config.tracking.shared_attitude_max_points, kMinSharedAttitudePoints);
     config.tracking.pnp_max_points = readPointLimit(
-        tracking, "pnp_max_points", config.tracking.pnp_max_points);
+        tracking, "pnp_max_points", config.tracking.pnp_max_points, 4);
     config.tracking.pose_point_hysteresis_px = tracking.value(
         "pose_point_hysteresis_px", config.tracking.pose_point_hysteresis_px);
     config.tracking.initial_distance_m = tracking.value(
@@ -530,7 +531,7 @@ ApplicationConfig loadApplicationConfig(const std::filesystem::path &path) {
       config.detector.maximum_area < config.detector.minimum_area ||
       config.detector.maximum_candidates < 4 ||
       config.detector.maximum_candidates > 64 ||
-      config.tracking.shared_attitude_max_points < 4 ||
+      config.tracking.shared_attitude_max_points < kMinSharedAttitudePoints ||
       (config.tracking.shared_attitude_max_points != kAllPosePoints &&
        config.tracking.shared_attitude_max_points >
            config.detector.maximum_candidates) ||

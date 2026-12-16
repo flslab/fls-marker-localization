@@ -376,6 +376,7 @@ void testTakeoffAttitudeAcquisition(const flsloc::GridMap &map) {
   config.tracking.maximum_reprojection_error_px = 5.0;
   config.tracking.projection_gate_px = 35.0;
   config.tracking.lost_after_frames = 2;
+  config.tracking.shared_attitude_max_points = 3;
 
   const flsloc::MyGridTile *tile = map.findTile(0, 0);
   require(tile != nullptr, "takeoff test tile missing");
@@ -432,6 +433,9 @@ void testTakeoffAttitudeAcquisition(const flsloc::GridMap &map) {
           "shared-attitude takeoff pose was not geometrically valid");
   require(acquired.poses.shared_attitude.valid && acquired.poses.pnp.valid,
           "takeoff tracking did not compute both pose techniques");
+  require(acquired.shared_attitude_matched.size() == 3 &&
+              acquired.pnp_matched.size() == 4,
+          "takeoff tracking did not enforce the shared-attitude point cap");
 
   controller.timestamp += 1.0 / 120.0;
   const flsloc::FrameResult tracked = pipeline.process(
@@ -456,25 +460,36 @@ void testTakeoffAttitudeAcquisition(const flsloc::GridMap &map) {
           "takeoff recovery fixture lost its visible MyGrid markers");
 
   cv::Mat partial_markers = cv::Mat::zeros(400, 640, CV_8UC1);
-  for (int marker = 0; marker < 3; ++marker) {
-    cv::circle(partial_markers, centers[marker], 8, cv::Scalar(255), -1);
-  }
+  cv::circle(partial_markers, centers[0], 8, cv::Scalar(255), -1);
   controller.timestamp = camera_timestamp + 1.0 / 120.0;
   const flsloc::FrameResult partial = pipeline.process(
       ++frame, controller.timestamp, partial_markers, controller);
   require(partial.state == flsloc::LocalizerState::Lost &&
               !partial.trackingPose().accepted,
-          "partial start tile incorrectly recovered tracking from lost");
+          "a single start-tile marker incorrectly recovered tracking from lost");
 
+  cv::circle(partial_markers, centers[1], 8, cv::Scalar(255), -1);
   controller.timestamp += 1.0 / 120.0;
   const flsloc::FrameResult recovered = pipeline.process(
-      ++frame, controller.timestamp, static_markers, controller);
+      ++frame, controller.timestamp, partial_markers, controller);
   require(recovered.state == flsloc::LocalizerState::TakeoffTracking,
           "visible start tile did not recover takeoff tracking from lost");
   require(recovered.source == flsloc::PoseSource::MyGrid &&
               recovered.trackingPose().accepted &&
-              recovered.matched.size() == 4,
-          "takeoff recovery did not solve the visible start tile pose");
+              recovered.shared_attitude_matched.size() == 2,
+          "takeoff recovery did not solve with two start-tile markers");
+
+  controller.landing_requested = true;
+  controller.landing_tile_i = tile->i;
+  controller.landing_tile_j = tile->j;
+  controller.timestamp += 1.0 / 120.0;
+  const flsloc::FrameResult landing = pipeline.process(
+      ++frame, controller.timestamp, partial_markers, controller);
+  require(landing.state == flsloc::LocalizerState::LandingTracking &&
+              landing.poses.shared_attitude.accepted &&
+              landing.shared_attitude_matched.size() == 2 &&
+              !landing.poses.pnp.valid,
+          "landing did not acquire the tile with two shared-attitude markers");
 }
 
 void testProcessingCrop(const flsloc::GridMap &map) {
@@ -660,9 +675,16 @@ void testMaximumPosePointsBound() {
           "\"all\" was not accepted for pnp_max_points");
   config["tracking"]["shared_attitude_max_points"] = 65;
   require(rejected(), "shared_attitude_max_points exceeded maximum_candidates");
-  config["tracking"]["shared_attitude_max_points"] = 3;
-  require(rejected(), "fewer than four SA points was accepted");
+  for (const int maximum : {2, 3}) {
+    config["tracking"]["shared_attitude_max_points"] = maximum;
+    require(load().tracking.shared_attitude_max_points == maximum,
+            "a shared-attitude maximum of two or three was rejected");
+  }
+  config["tracking"]["shared_attitude_max_points"] = 1;
+  require(rejected(), "a shared-attitude maximum below two was accepted");
   config["tracking"]["shared_attitude_max_points"] = 4;
+  config["tracking"]["pnp_max_points"] = 3;
+  require(rejected(), "a PnP maximum below four was accepted");
   config["tracking"]["pnp_max_points"] = "many";
   require(rejected(), "unknown pnp_max_points keyword was accepted");
   config["tracking"]["pnp_max_points"] = 4.5;

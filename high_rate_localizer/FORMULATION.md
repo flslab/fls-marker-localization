@@ -220,13 +220,13 @@ j^*(i)=\arg\min_{j\notin\mathcal A}
 $$
 
 Markers are visited in map order, so the pairing is greedy, not a global
-assignment. The landing-tile path uses $4\gamma$ and needs all four markers.
+assignment. The landing-tile path uses $4\gamma$ and needs at least two markers.
 The landing tile is the one the controller requests, or the configured default
 tile if the requested one is not in the map. The takeoff-tile path uses
 $4\gamma$ until the first shared-attitude pose of the session has been accepted
 and $\gamma$ afterward; it needs at least two markers. Recovery from `lost` on
 the start tile (§8) centres the gate on the last accepted camera position
-without the velocity prediction (23) and needs all four markers.
+without the velocity prediction (23) and needs at least two markers.
 
 ### Unlabelled HyperGrid
 
@@ -284,14 +284,16 @@ $\max(12\,\mathrm{mm},\,0.7\,s_m)$ of any known MyGrid marker ($s_m$ = MyGrid
 marker spacing) is excluded, so an always-on MyGrid cannot enter the HyperGrid
 point set. Because (13) uses an anchored predicted camera position, the
 unlabelled lattice is never used for a cold-start global position. HyperGrid
-tracking needs at least four associated points.
+tracking needs at least two associated points.
 
 ### Correspondence selection
 
 Every pose solve (bootstrap, MyGrid and HyperGrid) passes its associated points
 through this selection, once per technique. Let $N_{\max}$ be
-`shared_attitude_max_points` for (19) and `pnp_max_points` for (16) (each
-`"all"` or 4 up to $N_{\mathrm{blob}}$; defaults 4 and `"all"`; AP3P caps PnP at 4),
+`shared_attitude_max_points` for (19) and `pnp_max_points` for (16). Each
+accepts `"all"` or an integer up to $N_{\mathrm{blob}}$, with a minimum of 2
+for shared attitude and 4 for PnP. The defaults are 4 and `"all"`, respectively,
+and AP3P caps PnP at 4. Let
 $\mathbf c=[(W_{\mathrm{px}}-1)/2,(H_{\mathrm{px}}-1)/2]^\mathsf T$ the image
 centre, and $\mathcal S_{k-1}$ the marker set the same technique used in the last accepted frame.
 If more than $N_{\max}$ points are available, the $N_{\max}$ points with the
@@ -396,9 +398,7 @@ $$
 (19) minimizes an algebraic error in normalized image coordinates, not the
 pixel reprojection error (15); $e_{\mathrm{rms}}$ is evaluated afterwards with
 the full distortion model and is what the gate (25) tests. The estimator
-requires at least two correspondences. Four are required for HyperGrid and
-landing-tile tracking and for start-tile recovery; the two-point form is used
-only while tracking the known takeoff tile.
+requires at least two correspondences in every shared-attitude tracking mode.
 
 During tracking, (16) and (19) are both run on every frame, each on its own
 selected subset of the associated points (§5). PnP returns no solution when the set is smaller than
